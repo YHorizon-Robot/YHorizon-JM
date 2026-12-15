@@ -15,4 +15,4 @@
 
 上位机每个页面的图在 [host-rs/README.md](../host-rs/README.md)。
 
-机械制造以[机械 BOM](../mechanical/bom/README.md)和所选版本的加工文件为准；通信字段以[协议定义](../sdk/protocol/Motor%20CAN%20Protocol%20V1.0.md)及[协议编解码源码](../sdk/src/yfoc-protocol/src/lib.rs)为准。官网的交互模型用于学习参数关系，实机参数应通过设备回读、辨识和台架测试确认。
+机械制造以[机械 BOM](../mechanical/JM1/bom/README.md)和所选版本的加工文件为准；通信字段以[协议定义](../sdk/protocol/Motor%20CAN%20Protocol%20V1.0.md)及[协议编解码源码](../sdk/src/yfoc-protocol/src/lib.rs)为准。官网的交互模型用于学习参数关系，实机参数应通过设备回读、辨识和台架测试确认。

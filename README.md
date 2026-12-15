@@ -56,15 +56,17 @@ YHorizon-JM 是开源关节电机。本分支提供 GD32F303 固件 1.6、Rust �
 
 ## 当前电机
 
-仓库里是量产机的开源版本，以及套件用的铨州 CNC 版本。
+**[YH-JM2（80 系列）](mechanical/JM2/)** 提供[整机装配体](mechanical/JM2/asm/YH-JM2装配体开源版本.STEP)、WK5515H 无框电机子装配体和 24 个零件（12 个结构件、8 个齿轮、4 个无框电机零件）的 STEP 模型；标准件已包含在整机装配体中。
+
+**YH-JM1** 有量产机开源版本和套件用的铨州 CNC 版本。下文的整机参数、测试结果和复刻说明均适用于 JM1。
 
 | | 量产机开源版本 | 套件 / 铨州 CNC 开源版本 |
 | --- | --- | --- |
-| 模型 | `mechanical/MPdrawing/cad/`，含总装配体 | `mechanical/cnc/` 结构件，装配体和工程图在 `mechanical/asm/` |
+| 模型 | `mechanical/JM1/MPdrawing/cad/`，含总装配体 | `mechanical/JM1/cnc/` 结构件，装配体和工程图在 `mechanical/JM1/asm/` |
 | 内部 | 量产结构，太阳齿为花键销，输出保持架为三销 | 结构件按铨州加工改过公差和特征 |
-| 齿轮 | 与套件齿轮不能互换 | `mechanical/gears/`，只配这套结构 |
+| 齿轮 | 与套件齿轮不能互换 | `mechanical/JM1/gears/`，只配这套结构 |
 
-外形和电气是同一台 YH-JM1：
+两种 JM1 的外形和电气规格相同。
 
 | 项目 | 现状 |
 | --- | --- |
@@ -123,13 +125,13 @@ YHorizon-JM 是开源关节电机。本分支提供 GD32F303 固件 1.6、Rust �
 
 先对照清单备料、打板，不要直接下单目录里的其它文件：
 
-- 结构件、齿轮、标准件规格及部分采购链接见[机械 BOM](mechanical/bom/README.md) 和[采购表](mechanical/bom/组装购买清单.xlsx)。
+- 结构件、齿轮、标准件规格及部分采购链接见[机械 BOM](mechanical/JM1/bom/README.md) 和[采购表](mechanical/JM1/bom/组装购买清单.xlsx)。
 - 驱动器元器件：[`hardware/bom/BOM_YHorizon-JM.xlsx`](hardware/bom/BOM_YHorizon-JM.xlsx)
 
 两套机械的齿轮和结构件不能混装。
 
-- **量产机开源版本**，完整模型和总装配体在 `mechanical/MPdrawing/cad/`。总装配体是 [`YH-JM总装配体量产开源版本.STEP`](mechanical/MPdrawing/cad/YH-JM总装配体量产开源版本.STEP)，另一套齿数的总装配体是 [`YH-JM总装配体（50Z2）量产开源版本.STEP`](mechanical/MPdrawing/cad/YH-JM总装配体（50Z2）量产开源版本.STEP)。花键紧配见同目录 PDF。
-- **套件的铨州 CNC 版本**，结构件在 `mechanical/cnc/`，装配体是 [`YH-JM装配体开源版本.STEP`](mechanical/asm/YH-JM装配体开源版本.STEP)，工程图是 [`YH-JM工程图 v2.pdf`](mechanical/asm/YH-JM工程图%20v2.pdf)，齿轮在 `mechanical/gears/`。这些结构件按铨州的加工规则改过，孔位和特征和量产模型不完全相同。
+- **量产机开源版本**，完整模型和总装配体在 `mechanical/JM1/MPdrawing/cad/`。总装配体是 [`YH-JM总装配体量产开源版本.STEP`](mechanical/JM1/MPdrawing/cad/YH-JM总装配体量产开源版本.STEP)，另一套齿数的总装配体是 [`YH-JM总装配体（50Z2）量产开源版本.STEP`](mechanical/JM1/MPdrawing/cad/YH-JM总装配体（50Z2）量产开源版本.STEP)。花键紧配见同目录 PDF。
+- **套件的铨州 CNC 版本**，结构件在 `mechanical/JM1/cnc/`，装配体是 [`YH-JM装配体开源版本.STEP`](mechanical/JM1/asm/YH-JM装配体开源版本.STEP)，工程图是 [`YH-JM工程图 v2.pdf`](mechanical/JM1/asm/YH-JM工程图%20v2.pdf)，齿轮在 `mechanical/JM1/gears/`。这些结构件按铨州的加工规则改过，孔位和特征和量产模型不完全相同。
 
 **CNC 加工不保证和我们完全一致，建议多试、按自己的加工结果修改孔位。** 下单前请对照螺纹孔注意事项：
 
@@ -162,7 +164,7 @@ PCB 源工程（嘉立创 EDA Pro / EasyEDA Pro）：[`hardware/easyeda/ProPrj_Y
   左：驱动板与齿轮套件　｜　右：JM1 整机预售
 </p>
 
-自行制作或购买散件、套件时，除按[机械 BOM](mechanical/bom/README.md)备齐零件外，还需准备装配工具：
+自行制作或购买散件、套件时，除按[机械 BOM](mechanical/JM1/bom/README.md)备齐零件外，还需准备装配工具：
 
 - 压力机
 - 乐泰（Loctite）螺纹胶 / 固持胶
@@ -173,7 +175,7 @@ PCB 源工程（嘉立创 EDA Pro / EasyEDA Pro）：[`hardware/easyeda/ProPrj_Y
 - **24 V 电源（带 XT30 线材）**：用于电机供电。
 - **USB 转 CAN**：连接电脑与电机，配合上位机进行调试和控制。
 - **DAPLink 烧录器（带 0.8 mm 4P 烧录线）**：用于自制驱动板的首次烧录或后续固件更新。
-- **3D 打印测试工装**：用于电机固定和台架演示，不计入电机零件。[负载测试工装](mechanical/TFcad/负载测试工装-3D打印.step)、[测试工装固定](mechanical/TFcad/测试工装固定-3D打印.step)。
+- **3D 打印测试工装**：用于电机固定和台架演示，不计入电机零件。[负载测试工装](mechanical/JM1/TFcad/负载测试工装-3D打印.step)、[测试工装固定](mechanical/JM1/TFcad/测试工装固定-3D打印.step)。
 
 量产整机已完成装配与程序烧录，准备好电源、线材和通信适配器即可按教程使用；烧录器可按后续固件维护需要选配。
 
@@ -188,12 +190,14 @@ PCB 源工程（嘉立创 EDA Pro / EasyEDA Pro）：[`hardware/easyeda/ProPrj_Y
 
 | 目录 | 内容 |
 | --- | --- |
-| `mechanical/MPdrawing/cad/` | 量产机开源版本零件和总装配体 |
-| `mechanical/cnc/` | 铨州 CNC 开源版本结构件 |
-| `mechanical/asm/` | 铨州 / 套件装配体 STEP 和工程图 |
-| `mechanical/TFcad/` | 3D 打印测试工装：负载测试、台架固定 |
-| `mechanical/gears/` | 套件齿轮，不能与量产齿轮互换 |
-| `mechanical/bom/` | 零件 BOM 和标准件购买链接 |
+| `mechanical/JM1/` | JM1 机械模型、BOM 与测试工装根目录 |
+| `mechanical/JM1/MPdrawing/cad/` | 量产机开源版本零件和总装配体 |
+| `mechanical/JM1/cnc/` | 铨州 CNC 开源版本结构件 |
+| `mechanical/JM1/asm/` | 铨州 / 套件装配体 STEP 和工程图 |
+| `mechanical/JM1/TFcad/` | 3D 打印测试工装：负载测试、台架固定 |
+| `mechanical/JM1/gears/` | 套件齿轮，不能与量产齿轮互换 |
+| `mechanical/JM1/bom/` | JM1 零件 BOM 和标准件购买链接 |
+| [`mechanical/JM2/`](mechanical/JM2/) | JM2（80 系列）装配体、零件 STEP 和原文件名对照表 |
 | `hardware/easyeda/` | 嘉立创 EDA Pro 源工程 |
 | `hardware/schematic/` | 原理图 |
 | `hardware/fabrication/` | 制板文件 |
