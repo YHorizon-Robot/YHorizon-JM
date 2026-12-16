@@ -261,6 +261,9 @@ impl HostApp {
         height: f32,
     ) {
         ui.label(RichText::new("校准与辨识").font(theme::bold(27.0)));
+        if snap.devices.iter().any(|dev| dev.cyclic) {
+            ui.colored_label(YELLOW, "手动循环正在运行。读取参数、重算或校准会先停止循环并关桥，结束后不会自动恢复。");
+        }
         ui.add_space(10.0);
         self.commission_toolbar(ui, snap, busy);
 

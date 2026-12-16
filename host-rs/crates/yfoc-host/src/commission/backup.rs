@@ -299,7 +299,7 @@ pub(super) fn apply(
         return Err("导入参数暂存回读不一致，未提交 Flash".into());
     }
     progress("正在写入 Flash 并完整回读".into());
-    link.commit_exact(&preview.after)
+    link.commit_exact(live, &preview.after)
         .map_err(|error| format!("{error}。导入前备份：{}", path.display()))?;
     Ok((preview.after, path))
 }

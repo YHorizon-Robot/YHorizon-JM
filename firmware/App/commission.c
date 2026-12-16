@@ -76,8 +76,9 @@ static uint32_t s_record[PROFILE_WORDS];
 static uint8_t s_slot;
 static uint32_t s_stage[PROFILE_WORDS];
 static uint8_t s_stage_ready;
-/** @brief 流水线随暂存给出的相电流零偏；暂存取自运行值时无效，保存时改读 ADC 当前值。 */
+/** @brief 零偏不在参数字中。上位机保存前会重新 LOAD 并重写候选，用 CRC 绑定本轮零偏。 */
 static float s_stage_offset[2];
+static uint32_t s_stage_offset_crc;
 static uint8_t s_stage_offset_ok;
 static uint8_t s_drive_held;
 static uint32_t s_drive_seen;
@@ -307,6 +308,7 @@ static uint8_t Save(const uint32_t *words, const float *offsets)
   s_image = image;
   s_have_image = 1U;
   s_slot = slot;
+  s_stage_offset_ok = 0U;
   RefreshRecord();
   if (OffsetInRange(image.i_offset_a) && OffsetInRange(image.i_offset_b))
   {
@@ -489,7 +491,6 @@ static void StageFromLive(void)
   memcpy(s_stage, s_record, sizeof(s_stage));
   StoreControl(s_stage);
   s_stage_ready = 1U;
-  s_stage_offset_ok = 0U;
 }
 
 uint8_t Commission_Active(void)
@@ -683,6 +684,7 @@ static void CommitPipeline(void)
     return;
   }
   s_stage_offset_ok = Pipeline_GetOffsets(&s_stage_offset[0], &s_stage_offset[1]);
+  s_stage_offset_crc = Crc32(s_stage, sizeof(s_stage));
   for (uint8_t i = 0U; i < 8U; ++i) { Push((uint16_t)(i * 10U), 0U, 0U); }
 }
 
@@ -1033,6 +1035,7 @@ static uint8_t Begin(const uint8_t *p, uint8_t calibrated)
   (void)Servo_PauseForFlash();
   Servo_SnapshotConfig(&s.prior);
   Adc_GetCurrentOffset(&s.prior_offset[0], &s.prior_offset[1]);
+  s_stage_offset_ok = 0U;
   if (kind == YP_CM_KIND_DIR || kind == YP_CM_KIND_ENC) { s_verified = 0U; }
   s.kind = kind;
   s.variant = variant;
@@ -1117,7 +1120,7 @@ uint8_t Commission_Handle(const uint8_t data[8], uint32_t node, uint8_t calibrat
       {
         bytes[0] = ENCODER_CPR == 65536U ? 16U : 14U;
         bytes[1] = (uint8_t)CFG_ENC2_DIR;
-        Le_Put16(bytes + 2, (uint16_t)(CFG_GEAR_RATIO * 1000.0f));
+        Le_Put16(bytes + 2, ScaleToU16(CFG_GEAR_RATIO, 1000.0f));
         Le_Put16(bytes + 4, (uint16_t)(CFG_VERNIER_RESIDUE_TOL * 1000.0f));
       }
       else if (p[0] == YP_CM_INFO_PAGE_LIVE)
@@ -1247,11 +1250,13 @@ uint8_t Commission_Handle(const uint8_t data[8], uint32_t node, uint8_t calibrat
       else
       {
         const ServoMode_t previous = Servo_PauseForFlash();
+        const float *offsets = s_stage_offset_ok && Le_Get32(p + 2) == s_stage_offset_crc
+                             ? s_stage_offset : 0;
         const uint8_t angle_changed = (s_stage[PROFILE_W_FLAGS] & PROFILE_HAS_ENC) &&
             ((s_record[PROFILE_W_FLAGS] & PROFILE_ALIGNMENT_FLAGS) != (s_stage[PROFILE_W_FLAGS] & PROFILE_ALIGNMENT_FLAGS) ||
              s_stage[PROFILE_W_ENC] != s_record[PROFILE_W_ENC] || s_stage[PROFILE_W_OFFSET] != s_record[PROFILE_W_OFFSET]);
         if ((angle_changed && !SaveAlignment(s_stage)) ||
-            !Save(s_stage, s_stage_offset_ok ? s_stage_offset : 0)) { error = YP_CM_ERR_STORAGE; }
+            !Save(s_stage, offsets)) { error = YP_CM_ERR_STORAGE; }
         else if (angle_changed)
         {
           CaliNvData_t nv;

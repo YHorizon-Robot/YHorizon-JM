@@ -361,7 +361,11 @@ fn handle(session: &mut BusSession, bus: &mut Option<Box<dyn CanBus>>, event: Ui
                     action,
                     Action::Run { step: Step::Inspect, .. } | Action::Export { .. } | Action::PreviewImport { .. }
                 );
-                let stopped = if read_only { Ok(()) } else { session.command(Command::StopAll, now_us, bus) };
+                let stopped = if read_only {
+                    session.stop_for_profile_read(bus.as_mut(), now_us)
+                } else {
+                    session.command(Command::StopAll, now_us, bus)
+                };
                 stopped.and_then(|_| commission::execute_ui(bus.as_mut(), action, save, &bench.cancel, |message| {
                     lock(&bench.view).progress = message;
                 }))

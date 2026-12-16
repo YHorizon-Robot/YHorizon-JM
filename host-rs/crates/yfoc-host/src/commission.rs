@@ -37,7 +37,7 @@ use yfoc_protocol::commission::{
     KIND_LQ as LQ, KIND_PIPE as PIPE, KIND_POSITION as POSITION, KIND_RES as RES,
     KIND_VELOCITY as VELOCITY, OP_ERROR, OP_INFO as INFO, OP_PROFILE as PROFILE, OP_READ as READ,
     OP_SAMPLE as SAMPLE, OP_START as START, OP_STATUS as STATUS, OP_STOP as STOP, OP_WRITE as WRITE,
-    PROFILE_DESIGN, WN_DECI_MAX, WN_DECI_MIN, ERR_DATA, ERR_INVALID, ERR_LIMIT, ERR_NO_CALI,
+    PROFILE_COMMIT, PROFILE_DESIGN, WN_DECI_MAX, WN_DECI_MIN, ERR_DATA, ERR_FAULT, ERR_INVALID, ERR_LIMIT, ERR_NO_CALI,
     ST_DONE, ST_FAILED, ST_RUN, VERSION,
 };
 use yfoc_protocol::profile::{
@@ -451,7 +451,7 @@ impl std::fmt::Display for RequestError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Cancelled => formatter.write_str("试验已停止"),
-            Self::Rejected { op, code } => write!(formatter, "{}（0x{op:02X}）", error_name(*code)),
+            Self::Rejected { op, code } => write!(formatter, "{}（操作码 0x{op:02X}，固件错误码 {code}）", error_name(*code)),
             Self::Transport(message) => formatter.write_str(message),
         }
     }
@@ -474,12 +474,13 @@ impl Link<'_> {
             id: yfoc_protocol::ids(self.node).mgmt,
             data,
         };
-        let retries = if op == START || (op == PROFILE && payload[0] == 1) {
+        let commit = op == PROFILE && payload[0] == PROFILE_COMMIT;
+        let retries = if op == START || commit {
             1
         } else {
             3
         };
-        let timeout = if op == PROFILE && payload[0] == 1 {
+        let timeout = if commit {
             1200
         } else {
             100
@@ -488,7 +489,7 @@ impl Link<'_> {
             self.bus.send(&frame).map_err(|e| RequestError::Transport(e.to_string()))?;
             let end = Instant::now() + Duration::from_millis(timeout);
             while Instant::now() < end {
-                if self.cancel.load(Ordering::Relaxed) && !(op == PROFILE && payload[0] == 1) {
+                if self.cancel.load(Ordering::Relaxed) && !commit {
                     return Err(RequestError::Cancelled);
                 }
                 let Some(reply) = self
@@ -646,7 +647,7 @@ impl Link<'_> {
     }
 
     fn write_profile(&mut self, next: &Words) -> Result<(), RequestError> {
-        let mut data = [1, 0, 0, 0, 0, 0];
+        let mut data = [PROFILE_COMMIT, 0, 0, 0, 0, 0];
         data[2..].copy_from_slice(&backup::profile_crc(next).to_le_bytes());
         self.request_with_outcome(PROFILE, data).map(|_| ())
     }
@@ -713,7 +714,22 @@ impl Link<'_> {
         Ok(samples)
     }
 
-    fn commit_exact(&mut self, next: &Words) -> Result<(), String> {
+    /// 故障应答只给出校准错误码。再读一次节点状态，不清故障，也不影响后续参数回读。
+    fn commit_fault_status(&mut self) -> String {
+        match yfoc_motor_sdk::Joint::new(&mut *self.bus, self.node).and_then(|mut joint| joint.status()) {
+            Ok(status) => {
+                let hint = if status.fault & yfoc_protocol::FAULT_CMD_TIMEOUT != 0 {
+                    "请检查运动指令发送间隔和超时设置（CMD_TIMEOUT）"
+                } else {
+                    "请检查驱动故障和编码器就绪状态"
+                };
+                format!("节点状态 {}，故障 {}（0x{:04X}）。{hint}", status.state_name, status.fault_name, status.fault)
+            }
+            Err(error) => format!("节点状态读取失败，请检查设备连接。{error}"),
+        }
+    }
+
+    fn commit_exact(&mut self, previous: &Words, next: &Words) -> Result<(), String> {
         if self.cancel.load(Ordering::Relaxed) {
             return Err("操作已停止，参数尚未提交".into());
         }
@@ -725,27 +741,33 @@ impl Link<'_> {
             bus: &mut *self.bus, node: self.node, cancel: &finish_readback,
             seq: self.seq, token: self.token, trace: None,
         };
-        let result = match committing.write_profile(next) {
-            Ok(()) => match committing.profile() {
-                Ok(saved) if saved == *next => Ok(()),
-                Ok(_) => Err("保存后的完整参数回读与提交值不同".into()),
-                Err(error) => Err(format!("已收到保存应答，但完整参数回读失败，保存与应用结果尚未完整确认：{error}")),
-            },
-            Err(RequestError::Transport(commit_error)) => Err(match committing.profile() {
-                Ok(saved) if saved == *next =>
-                    "参数已保存并回读一致，但设备应用结果未确认；请重新读取节点后检查".into(),
-                Ok(_) => format!("未收到设备保存应答，回读参数与提交值不同。{commit_error}"),
-                Err(read_error) => format!("保存结果无法确认，请回读设备参数。{commit_error}；{read_error}"),
-            }),
-            Err(error @ RequestError::Rejected { .. }) => Err(match committing.profile() {
-                Ok(saved) if saved == *next => format!("{error}；完整参数回读与提交值一致，但设备应用未确认"),
-                Ok(_) => format!("{error}；完整参数回读与提交值不同，未确认保存成功"),
-                Err(read_error) => format!("{error}；保存结果无法确认，请回读设备参数。{read_error}"),
-            }),
-            Err(error) => Err(error.to_string()),
+        let reply = committing.write_profile(next);
+        let fault = match reply {
+            Err(RequestError::Rejected { code: ERR_FAULT, .. }) => Some(committing.commit_fault_status()),
+            _ => None,
         };
+        let readback = committing.profile();
         self.seq = committing.seq;
-        result
+        let outcome = match readback {
+            Ok(saved) if saved == *next => match reply {
+                Ok(()) => return Ok(()),
+                Err(RequestError::Transport(_)) if previous != next =>
+                    "参数已保存并回读一致，但设备应用结果未确认。请重新读取节点后检查".into(),
+                _ => "完整参数回读与提交值一致，但设备应用未确认".into(),
+            },
+            Ok(saved) if saved == *previous => "完整参数回读仍为原参数，未确认保存成功".into(),
+            Ok(_) => "完整参数回读与提交值和原参数均不同，请检查设备参数".into(),
+            Err(error) => format!("完整参数回读失败，保存结果无法确认。{error}"),
+        };
+        let message = match reply {
+            Ok(()) => "已收到保存应答".into(),
+            Err(error @ RequestError::Rejected { .. }) => format!("设备拒绝提交参数，{error}"),
+            Err(error) => format!("未收到设备保存应答，{error}"),
+        };
+        Err(match fault {
+            Some(status) => format!("{message}。{outcome}。{status}"),
+            None => format!("{message}。{outcome}"),
+        })
     }
 }
 
@@ -756,6 +778,10 @@ pub fn execute_ui(
     cancel: &AtomicBool,
     mut progress: impl FnMut(String),
 ) -> Result<ResultView, String> {
+    // 并行模拟同一节点时不向现场校准目录写入同名历史。
+    #[cfg(test)]
+    use self::offline::execute;
+
     if !save {
         return execute(bus, action, cancel, progress);
     }
@@ -934,7 +960,7 @@ fn execute_action(
                 }
                 link.stage(&current, &after)?;
                 progress("全部验证通过，正在保存编码器标定与二阶补偿并回读".into());
-                link.commit_exact(&after)?;
+                link.commit_exact(&current, &after)?;
                 format!("{report}。已自动保存，完整参数回读一致。旧齿槽补偿已关闭，可重新生成")
             } else {
                 candidate = Some(Candidate {
@@ -978,7 +1004,7 @@ fn execute_action(
             }
             progress("正在写入参数并回读校验".into());
             link.stage(&live, &c.after)?;
-            link.commit_exact(&c.after)?;
+            link.commit_exact(&live, &c.after)?;
             after = c.after;
             curves = c.responses;
             format!("{}已保存，{} 字回读一致", c.step.label(), WORDS)
@@ -1007,7 +1033,7 @@ fn execute_action(
             }
             after[W_FLAGS] &= !HAS_COG;
             link.stage(&live, &after)?;
-            link.commit_exact(&after)?;
+            link.commit_exact(&live, &after)?;
             "齿槽补偿已关闭并保存".into()
         }
     };

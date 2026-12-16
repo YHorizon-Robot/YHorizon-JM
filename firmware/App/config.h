@@ -198,6 +198,18 @@ CFG_STATIC_ASSERT(CFG_CUR_KI_MAX / YP_CUR_KI_LSB <= YP_U16_MAX, "current Ki max 
 #ifndef CFG_TUNE_PIPE_I_A
 #define CFG_TUNE_PIPE_I_A           CFG_MIN(4.5f, CFG_I_MAX_A)
 #endif
+/** @brief 一键校准的静止判定使用 9 ms 位置差分，避免高频测速噪声反复打断等待。 */
+#ifndef CFG_TUNE_SETTLE_DIFF
+#define CFG_TUNE_SETTLE_DIFF        (0U)
+#endif
+/** @brief 一键测阻高档电压按此电流乘默认相电阻计算，低档取一半。 */
+#ifndef CFG_TUNE_RS_A
+#define CFG_TUNE_RS_A               (0.70f)
+#endif
+/** @brief 电感方波正负半周配对积分。仅适用于留有足够采样窗口的板卡。 */
+#ifndef CFG_TUNE_L_INTEGRAL
+#define CFG_TUNE_L_INTEGRAL         (0U)
+#endif
 /** @brief 一键联合辨识的加速 iq 上限，A。实际指令还受 CFG_TUNE_PIPE_I_A 限制。 */
 #ifndef CFG_TUNE_DYN_I_A
 #define CFG_TUNE_DYN_I_A            (0.70f)

@@ -141,43 +141,37 @@ static Metrics MeasureStep(Plant *p, float target)
 
 static void ParameterSweep(void)
 {
-  static const float motors[2][2] = {{5.16f, 0.00238f}, {2.8f, 0.002f}};
-  static const char *names[2] = {"YH_JM R/L", "YH_JM2 R/L with YH_JM tuning"};
   static const float factors[3] = {0.7f, 1.0f, 1.3f};
   static const float angles[2] = {0.0f, 1.137f};
-  unsigned motor;
   unsigned r;
   unsigned l;
   unsigned delay;
   unsigned angle;
   unsigned sign;
 
-  for (motor = 0U; motor < 2U; ++motor)
+  float worst_settle = 0.0f;
+  float worst_overshoot = 0.0f;
+  for (r = 0U; r < 3U; ++r)
+  for (l = 0U; l < 3U; ++l)
+  for (delay = 1U; delay <= 2U; ++delay)
+  for (angle = 0U; angle < 2U; ++angle)
+  for (sign = 0U; sign < 2U; ++sign)
   {
-    float worst_settle = 0.0f;
-    float worst_overshoot = 0.0f;
-    for (r = 0U; r < 3U; ++r)
-    for (l = 0U; l < 3U; ++l)
-    for (delay = 1U; delay <= 2U; ++delay)
-    for (angle = 0U; angle < 2U; ++angle)
-    for (sign = 0U; sign < 2U; ++sign)
+    Plant p;
+    Metrics m;
+    InitPlant(&p, CFG_MOTOR_R_OHM, CFG_MOTOR_L_H, factors[r], factors[l],
+              delay, angles[angle]);
+    m = MeasureStep(&p, sign == 0U ? 1.0f : -1.0f);
+    worst_settle = fmaxf(worst_settle, m.settle_ms);
+    worst_overshoot = fmaxf(worst_overshoot, m.overshoot_pct);
+    if ((r == 1U) && (l == 1U) && (angle == 0U) && (sign == 0U))
     {
-      Plant p;
-      Metrics m;
-      InitPlant(&p, motors[motor][0], motors[motor][1], factors[r], factors[l],
-                delay, angles[angle]);
-      m = MeasureStep(&p, sign == 0U ? 1.0f : -1.0f);
-      worst_settle = fmaxf(worst_settle, m.settle_ms);
-      worst_overshoot = fmaxf(worst_overshoot, m.overshoot_pct);
-      if ((r == 1U) && (l == 1U) && (angle == 0U) && (sign == 0U))
-      {
-        printf("%s nominal, delay=%u: settle_2pct=%.3f ms overshoot=%.3f%%\n",
-               names[motor], delay, (double)m.settle_ms, (double)m.overshoot_pct);
-      }
+      printf("%s nominal, delay=%u: settle_2pct=%.3f ms overshoot=%.3f%%\n",
+             BOARD_NAME, delay, (double)m.settle_ms, (double)m.overshoot_pct);
     }
-    printf("%s independent R/L +/-30%% sweep: worst_settle=%.3f ms worst_overshoot=%.3f%%\n",
-           names[motor], (double)worst_settle, (double)worst_overshoot);
   }
+  printf("%s independent R/L +/-30%% sweep: worst_settle=%.3f ms worst_overshoot=%.3f%%\n",
+         BOARD_NAME, (double)worst_settle, (double)worst_overshoot);
 }
 
 static void SaturationAndReversal(void)

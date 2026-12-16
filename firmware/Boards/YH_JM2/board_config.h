@@ -3,7 +3,7 @@
 
 /**
  * @brief YH_JM2：GD32F303，8 MHz 晶振，KTH7812。
- *        极对数 14，线电阻 5.6 Ω，线电感 4 mH，减速比 31。
+ *        极对数 14，线电阻 1.30 Ω（相电阻 0.65 Ω），线电感 4 mH，总减速比 240/7。
  *        游标齿数与 YH_JM 相同，30/31。
  */
 #define BOARD_NAME                  "YH_JM2"
@@ -23,15 +23,21 @@
 #define CFG_ENCODER_TYPE            CFG_ENCODER_KTH7812
 
 #define CFG_POLE_PAIRS              (14U)
-#define CFG_MOTOR_R_LL_OHM          (5.6f)
+#define CFG_MOTOR_R_LL_OHM          (1.30f)
 #define CFG_MOTOR_L_LL_H            (4.0e-3f)
 /** @brief 转矩常数，Nm/A。对应电流环的相电流峰值 Iq，不是有效值。 */
-#define CFG_MOTOR_KT_NM_A           (0.43f)
-/** @brief 相电阻 2.8 Ω，24 V 约 2 A。扣掉电阻压降后速度约 20 rad/s。 */
+#define CFG_MOTOR_KT_NM_A           (0.14f)
+/** @brief 额定相电流和电机轴额定速度。 */
 #define CFG_MOTOR_RATED_A           (2.5f)
 #define CFG_MOTOR_RATED_RAD_S       (25.0f)
-/** @brief 24 V 下可用电压 10.8 V，按标称 Kt 算 40 rad/s 的反电势已约 11.5 V。
- *         在额定速度前切到滑行，给位置差分滞后和电阻压降留余量。 */
+/** @brief KTH7812 静止时 500 Hz 速度反馈偶发超过 0.8 rad/s。只对校准静止判定做差分。 */
+#define CFG_TUNE_SETTLE_DIFF        (1U)
+/** @brief 测阻用同极性 0.65 / 1.30 V，增大两档电流差。对齐及测阻时另查额定电流。 */
+#define CFG_TUNE_RS_A               (2.0f)
+#define CFG_TUNE_RS_LIMIT_A         CFG_MOTOR_RATED_A
+/** @brief 方波末段电流变化接近 ADC 量化步长，改用正负半周配对积分。 */
+#define CFG_TUNE_L_INTEGRAL         (1U)
+/** @brief 在额定速度 25 rad/s 前切到滑行，给位置差分滞后留余量。 */
 #define CFG_TUNE_DYN_SPEED_RAD_S    (23.0f)
 /** @brief 切换速度较低，滑行时间较短，增加一次往返以补足采样窗口。 */
 #define CFG_TUNE_DYN_ROUNDS         (4U)
@@ -45,6 +51,7 @@
 
 #define CFG_VERNIER_TEETH1          (30U)
 #define CFG_VERNIER_TEETH2          (31U)
-#define CFG_GEAR_RATIO              (31.0f)
+/** @brief 电机轴到最终输出轴的总减速比。30/31 齿游标仅用于定圈。 */
+#define CFG_GEAR_RATIO              (240.0f / 7.0f)
 
 #endif /* YH_JM2_BOARD_CONFIG_H */

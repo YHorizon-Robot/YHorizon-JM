@@ -18,7 +18,7 @@
 #include "pwm.h"
 #include "servo.h"
 
-/* 直接进入第 6 步，注入模拟的电流和电压，使用实际的激励与求解代码。 */
+/* 直接进入�?6 步，注入模拟的电流和电压，使用实际的激励与求解代码�?*/
 #include "../firmware/App/pipeline.c"
 
 static unsigned checks, writes;
@@ -140,7 +140,8 @@ static float DriveFrame(uint32_t base, uint8_t byte0)
 }
 uint8_t Can_Send(uint32_t id, const uint8_t data[8])
 {
-  CHECK(id == YP_CAN_COMMISSION + 1U || id == YP_CAN_ACK + 1U || id == YP_CAN_FB + 1U);
+  CHECK(id == YP_CAN_COMMISSION + 1U || id == YP_CAN_ACK + 1U || id == YP_CAN_FB + 1U ||
+        id == YP_CAN_CURRENT_CONFIG + 1U);
   memcpy(reply, data, sizeof(reply));
   return 1U;
 }
@@ -459,7 +460,7 @@ static void TestZero(void)
   Reboot();
   CHECK(Cali_Start());
   Comm_Init(0U);
-  SetZero(1U, 2U); /* INVALID_STATE：未标定的零点没有意义。 */
+  SetZero(1U, 2U); /* INVALID_STATE：未标定的零点没有意义�?*/
   Comm_Init(1U);
   CHECK(CaliNv_Load(&saved));
   const float before = saved.mt_zero_rad;
@@ -519,9 +520,8 @@ static uint16_t ResistanceSampleMv(unsigned ms)
 
 static void TestResistancePlateaus(void)
 {
-  /* Original JM firmware retains its 500 mV floor; model-aware variants and
-     G4 allow lower excitation. Check the same ramp fractions on every board. */
-  const uint16_t amplitude = (BOARD_ID == YP_BOARD_YH_JM && CFG_MOTOR_MODEL == 0U) ? 600U : 400U;
+  /* Check the same ramp fractions without going below the board's minimum. */
+  const uint16_t amplitude = CFG_TUNE_MIN_SWEEP_MV > 400U ? 600U : 400U;
   const float scale = (float)amplitude / 400.0f;
   Reboot();
   CHECK(Cali_Start());
@@ -581,7 +581,7 @@ static void TestForeignProfile(void)
     memcpy(flash[slot] + crc_offset, &crc, sizeof(crc));
   }
   Reboot();
-  /* 对齐角归标定记录所有，别的电机的整定档案只是被弃用。 */
+  /* 对齐角归标定记录所有，别的电机的整定档案只是被弃用�?*/
   CHECK(Cali_Start());
   CHECK(Commission_Cogging(0U) == 0.0f);
 }
@@ -837,7 +837,7 @@ static void TestFrictionFeedforward(void)
   CHECK(reply[0] == 0x37 && !pwm);
   uint32_t flash_flags;
   memcpy(&flash_flags, flash[1] + offsetof(ProfileImage, words), sizeof(flash_flags));
-  CHECK(flash_flags == (7U | 64U | (100UL << 16))); /* 对齐角只存在标定记录里。 */
+  CHECK(flash_flags == (7U | 64U | (100UL << 16))); /* 对齐角只存在标定记录里�?*/
   Reboot();
   CHECK(Cali_Start());
   Servo_SetInnerLoop(YP_INNER_LOOP_CURRENT);
@@ -849,7 +849,9 @@ static void TestFrictionFeedforward(void)
   CHECK(Commission_Friction(0.2f, 12.0f) == 0.0f);
   CHECK(Commission_Friction(-0.2f, 12.1f) == 0.0f);
   const float ff = Commission_Friction(0.2f, 0.0f);
-  CHECK(ff > 0.089f && ff < 0.090f && Commission_Friction(-0.2f, 0.0f) == -ff);
+  /* JM2 在输出轴 0.2 rad/s 时电机轴�?48/7 rad/s，落�?5�?2 rad/s 衰减区间�?*/
+  const float fade = BOARD_ID == YP_BOARD_YH_JM2 ? 36.0f / 49.0f : 1.0f;
+  CHECK(fabsf(ff - 0.08944272f * fade) < 1e-6f && Commission_Friction(-0.2f, 0.0f) == -ff);
   Servo_SetCtrlMode(SERVO_CTRL_VELOCITY);
   Servo_SetVelocityCmd(0.2f);
   Servo_OnCtrlIsr();
@@ -958,7 +960,15 @@ static void TestAutotuneTrials(void)
      sample above the output-speed threshold must restart the entire window. */
   for (uint8_t kind = 6U; kind <= 10U; ++kind)
   {
-    StartTrial(kind, 0U, 200);
+    int16_t goal = 200;
+    if (kind >= YP_CM_KIND_COG && (float)goal * CFG_GEAR_RATIO > 4500.0f)
+    {
+      /* JM2 �?0.2 rad/s 输出轴速度会超过齿槽扫描的电机轴限�?4.5 rad/s�?*/
+      Frame(YP_CM_OP_START, kind, 0U, (21UL << 16) | (uint16_t)goal, 1U);
+      CHECK(reply[0] == 0xb1 && reply[2] == YP_CM_ERR_LIMIT && !pwm && !Commission_Active());
+      goal = 100;
+    }
+    StartTrial(kind, 0U, goal);
     CHECK(Commission_IqLimit() == CFG_I_MAX_A);
     TrialTime(199U, 0.0f, 1U);
     Status();
@@ -1312,7 +1322,7 @@ static void TestProfileExtension(void)
   w[PROFILE_W_PSI] = Bits(0.00501f);
   w[PROFILE_W_ECC] = (uint16_t)-2 | (4UL << 16);
   for (unsigned i = 0; i < PROFILE_WORDS; ++i) { Frame(0x36, (uint8_t)i, 0, w[i], 0U); }
-  /* 只对前 144 字算的 CRC 不再接受。 */
+  /* 只对�?144 字算�?CRC 不再接受�?*/
   Frame(0x37, 1, 0, ByteCrc(w, PROFILE_TABLE_END * sizeof(uint32_t)), 0U);
   CHECK(reply[0] == 0xb7);
   Frame(0x37, 1, 0, Crc(w), 0U);
@@ -1338,7 +1348,7 @@ static void TestProfileExtension(void)
 }
 
 /**
- * @brief 与 Pipeline 外环公式相同的期望增益。单独重算只受电流环带宽 1/10 的约束。
+ * @brief �?Pipeline 外环公式相同的期望增益。单独重算只受电流环带宽 1/10 的约束�?
  */
 static void ExpectedOuter(float j, float b, float kt, float wn_hz, float bw_hz,
                           float *vel_kp, float *vel_ki, float *pos_kp)
@@ -1438,7 +1448,7 @@ static void TestRedesignOuter(void)
   ExpectedOuter(j, b, kt, 4.0f, 800.0f, &vel_kp, &vel_ki, &pos_kp);
   CHECK(StageWord(PROFILE_W_POS_KP) == Bits(pos_kp));
   CHECK(pos_kp > 6.0f && pos_kp < 7.0f);
-  /* 电流环 200 Hz 时，请求 80 Hz 只能得到 20 Hz。 */
+  /* 电流�?200 Hz 时，请求 80 Hz 只能得到 20 Hz�?*/
   Frame(0x36, PROFILE_W_BW, 0, Bits(200.0f), 1U);
   CHECK(reply[0] == 0x36);
   Frame(0x37, YP_CM_PROFILE_DESIGN, 0, 800U, 1U);
@@ -1471,9 +1481,240 @@ static void TestPipelineOuterRequest(void)
   }
 }
 
+static void TestPipelineSettle(void)
+{
+  Reboot();
+  /* 首次和越界后的重试都必须完整等待 40 ms，重试时不重启控制器�?*/
+  for (unsigned attempt = 0U; attempt < 2U; ++attempt)
+  {
+    const float origin = (float)attempt;
+    CHECK(Pipeline_Prepare(0U) == 0U);
+    CHECK(Pipeline_Start() == 0U);
+    CHECK(s_phase == PH_SETTLE && s_ticks == 0U && s_sub == 0U);
+    for (uint32_t k = 1U; k <= Ms(45U); ++k)
+    {
+      /* JM2 静止时位置轻微抖动，500 Hz 速度反馈偶有单拍尖峰�?*/
+      const float sign = ((k / Ms(1U)) & 1U) ? 1.0f : -1.0f;
+      const float jitter = BOARD_ID == YP_BOARD_YH_JM2 ? sign : 0.0f;
+      const float speed = k % Ms(1U) == 0U ? jitter * 1.1f : 0.0f;
+      CHECK(Pipeline_OnPwm(100U, origin + jitter * 0.0007f, speed) == 0U);
+      CHECK(s_phase == (k < Ms(40U) ? PH_SETTLE : PH_OFFSET));
+    }
+    CHECK(s_ticks == Ms(5U));
+    CHECK(Pipeline_OnPwm(100U, origin + 0.051f, 0.0f) == YP_CM_ERR_TRAVEL);
+    Pipeline_Stop();
+    if (attempt == 0U) { s_sub = 1U; } /* 模拟中断时遗留的子阶段�?*/
+  }
+}
+
+static void TestJm2Defaults(void)
+{
+  ServoConfig_t cfg;
+  Reboot();
+  CHECK(fabsf(CFG_MOTOR_R_OHM - 0.65f) < 1e-6f);
+  CHECK(fabsf(CFG_MOTOR_KT_NM_A - 0.14f) < 1e-6f);
+  CHECK(fabsf(CFG_GEAR_RATIO - (30.0f / 7.0f) * 8.0f) < 1e-6f);
+  CHECK(CFG_VERNIER_TEETH1 == 30U && CFG_VERNIER_TEETH2 == 31U);
+  Servo_SnapshotConfig(&cfg);
+  CHECK(fabsf(cfg.cur_ki - 0.65f * FOC_TWO_PI * CFG_CUR_BW_HZ) < 0.01f);
+  Frame(YP_CM_OP_INFO, YP_CM_INFO_PAGE_ENCODER, 0U, 0U, 0U);
+  CHECK(reply[0] == YP_CM_OP_INFO && ReplyWord(4) == 34286U);
+  Comm_Init(0U);
+  request = (CanFrame_t){.id = YP_CAN_MGMT + 1U, .data = {YP_CMD_GET_CURRENT_CONFIG, 17U, 2U}};
+  pending = 1U;
+  Comm_Process();
+  CHECK(ReplyWord(4) == 3429U);
+}
+
+static void SimulateJm2L(float henry, uint8_t q_axis, unsigned periods, unsigned drop_every)
+{
+  const unsigned delay = q_axis ? 3U : 2U;
+  const float lsb = CFG_ADC_VREF_V / (CFG_ADC_FULLSCALE * CFG_CSA_GAIN * CFG_SHUNT_OHM);
+  const float gain = 1.0f - expf(-CFG_PWM_DT_S * s_rs / henry);
+  float voltage[3] = {0}, current = 0.0f;
+  uint32_t seed = 11U;
+  ArmSquare();
+  CHECK(s_half == 24U && fabsf(InductanceVolts() - 0.5f) < 1e-6f);
+  for (s_ticks = 1U; s_ticks < periods * 2U * s_half; ++s_ticks)
+  {
+    if (q_axis) { ApplySquareAligned(InductanceVolts(), 1.0f); }
+    else { ApplySquare(InductanceVolts(), 0.0f); }
+    /* 用延迟的实际指令精确离散 RL，再叠加半码噪声、ADC 量化和固定零偏�?*/
+    current += gain * (voltage[s_ticks % delay] / s_rs - current);
+    voltage[s_ticks % delay] = s_v_cmd;
+    seed = seed * 1664525U + 1013904223U;
+    const float noise = ((float)(seed >> 24) - 127.5f) / 256.0f;
+    const float measured = lsb * roundf(current / lsb + noise) + 0.035f;
+    s_id = q_axis ? 0.0f : measured;
+    s_iq = q_axis ? measured : 0.0f;
+    /* 仅在正半周中间丢一拍，首末采样仍有效�?*/
+    s_have_i = drop_every == 0U || s_ticks % (drop_every * 2U * s_half) != 11U;
+    NoteL(q_axis);
+  }
+}
+
+static void TestJm2Inductance(void)
+{
+  const float loads[] = {0.20e-3f, 0.454e-3f, 0.70e-3f};
+  float result;
+  Reboot();
+  CHECK(Pipeline_Prepare(0U) == 0U);
+  CHECK(fabsf(s_v_hi - 1.30f) < 1e-6f && fabsf(s_v_lo - 0.65f) < 1e-6f);
+  CHECK(Pipeline_Start() == 0U);
+  Enter(PH_RES_HI, 2U);
+  /* 测阻允许 2 A，合成电流超过额定值时立即停止�?*/
+  s_have_i = 1U;
+  s_id = 2.0f;
+  s_iq = 0.0f;
+  CHECK(Pipeline_OnPwm(100U, 0.0f, 0.0f) == 0U);
+  s_have_i = 1U;
+  s_iq = 1.6f;
+  CHECK(Pipeline_OnPwm(100U, 0.0f, 0.0f) == YP_CM_ERR_CURRENT_LIMIT);
+  Pipeline_Stop();
+  s_rs = 0.7666f;
+  for (unsigned i = 0U; i < sizeof(loads) / sizeof(loads[0]); ++i)
+  {
+    for (uint8_t axis = 0U; axis < 2U; ++axis)
+    {
+      SimulateJm2L(loads[i], axis, 33U, 4U);
+      CHECK(FinishL(&result) == 0U && fabsf(result / loads[i] - 1.0f) < 0.02f);
+    }
+  }
+  SimulateJm2L(loads[0], 0U, 33U, 1U); /* 只有负半周完整�?*/
+  CHECK(FinishL(&result) == YP_CM_ERR_DATA);
+  SimulateJm2L(loads[1], 1U, 4U, 0U); /* 忽略首周期后只剩三对�?*/
+  CHECK(FinishL(&result) == YP_CM_ERR_DATA);
+  SimulateJm2L(loads[1], 1U, 5U, 0U);
+  CHECK(FinishL(&result) == 0U);
+}
+
+static void TestJm2StartupMotion(void)
+{
+  Reboot();
+  /* 位置差分尚未就绪时，绝对位移保护也要在越界当拍生效�?*/
+  CHECK(Pipeline_Prepare(0U) == 0U);
+  CHECK(Pipeline_Start() == 0U);
+  CHECK(Pipeline_OnPwm(100U, 0.0f, 0.0f) == 0U);
+  CHECK(Pipeline_OnPwm(100U, -0.051f, 0.0f) == YP_CM_ERR_TRAVEL);
+  Pipeline_Stop();
+
+  /* 即使瞬时速度读数为零，正反向持续运动也应在越�?0.05 rad 之前被识别�?*/
+  for (int dir = -1; dir <= 1; dir += 2)
+  {
+    uint8_t error = 0U;
+    CHECK(Pipeline_Prepare(0U) == 0U);
+    CHECK(Pipeline_Start() == 0U);
+    for (uint32_t k = 0U; k < Ms(15U) && error == 0U; ++k)
+    {
+      const float theta = (float)dir * 1.2f * (float)k * CFG_PWM_DT_S;
+      error = Pipeline_OnPwm(100U, theta, 0.0f);
+    }
+    CHECK(error == YP_CM_ERR_TRAVEL && s_phase == PH_SETTLE);
+    Pipeline_Stop();
+  }
+}
+
+static void TestJm2StopWindows(void)
+{
+  const uint8_t phases[] = {PH_ALIGN, PH_ZERO, PH_FINE_D};
+  Reboot();
+  CHECK(Pipeline_Prepare(0U) == 0U && Pipeline_Start() == 0U);
+  /* 每次停靠位置不同。新窗口填满之前不能计停稳，填满后不能被单拍噪声打断�?*/
+  for (unsigned j = 0U; j < sizeof(phases) / sizeof(phases[0]); ++j)
+  {
+    Enter(phases[j], 2U);
+    s_zero_calm = 0U;
+    for (uint32_t k = 1U; k <= Ms(55U); ++k)
+    {
+      const float jitter = (k / Ms(1U)) % 2U ? 0.0007f : -0.0007f;
+      const float speed = k % Ms(1U) == 0U ? 1.1f : 0.0f;
+      CHECK(Pipeline_OnPwm(100U, (float)j + jitter, speed) == 0U);
+      const uint32_t held = phases[j] == PH_ZERO ? s_zero_calm : s_calm;
+      CHECK(held == (k < Ms(10U) ? 0U : k - Ms(10U) + 1U));
+    }
+  }
+  Pipeline_Stop();
+}
+
+/* GUI 保存前会 LOAD 复核原参数，再按差异写回候选。零偏不�?173 字中�?*/
+static void TestPipelineSaveOffsets(void)
+{
+  for (unsigned changed = 0U; changed < 2U; ++changed)
+  {
+    uint32_t candidate[PROFILE_WORDS], live[PROFILE_WORDS];
+    memset(flash, 0xff, sizeof(flash));
+    memset(metadata, 0xff, sizeof(metadata));
+    Reboot();
+    Adc_SetCurrentOffset(2047.0f, 2049.0f);
+    ReadStage(live, 0U);
+    Frame(YP_CM_OP_START, YP_CM_KIND_PIPE, 0U, 21UL << 16, 0U);
+    CHECK(reply[0] == YP_CM_OP_START);
+    Simulate(5U);
+    CHECK(s_started && s_phase == PH_SETTLE);
+    /* 跳到校准最后一个求解任务，走实际暂存、关桥和恢复路径�?*/
+    s_rs = 0.63f;
+    s_ld = 0.00028f;
+    s_lq = 0.00036f;
+    s_mean_a = 2008.25f;
+    s_mean_b = 2009.5f;
+    s_pp = CFG_POLE_PAIRS;
+    s_offset = 1.5f;
+    s_dir = s_torque = 1;
+    s_psi = 0.0067f;
+    s_j = 0.00005f;
+    s_kt = 0.14f;
+    s_b = s_coulomb_a = 0.0f;
+    DesignCurrent();
+    DesignSpeed();
+    Request(JOB_FINISH);
+    Commission_Service();
+    Status();
+    CHECK(reply[2] == YP_CM_ST_DONE && !pwm);
+    Pipeline_WriteStage(candidate);
+    Frame(YP_CM_OP_STOP, 0U, 0U, 0U, 0U);
+    CHECK(adc_offset[0] == 2047.0f && adc_offset[1] == 2049.0f);
+    ReadStage(live, 0U);
+    if (changed) { candidate[PROFILE_W_OFFSET] = Bits(1.6f); }
+    for (unsigned i = 0; i < PROFILE_WORDS; ++i)
+    {
+      if (live[i] != candidate[i]) { Frame(YP_CM_OP_WRITE, (uint8_t)i, 0U, candidate[i], 0U); }
+    }
+    Frame(YP_CM_OP_PROFILE, YP_CM_PROFILE_COMMIT, 0U, Crc(candidate), 0U);
+    CHECK(reply[0] == YP_CM_OP_PROFILE && !pwm);
+    Adc_SetCurrentOffset(2048.0f, 2048.0f);
+    Reboot();
+    CHECK(adc_offset[0] == (changed ? 2047.0f : 2008.25f));
+    CHECK(adc_offset[1] == (changed ? 2049.0f : 2009.5f));
+  }
+}
+
+static void TestSaveAfterCommandTimeout(void)
+{
+  uint32_t before[PROFILE_WORDS], after[PROFILE_WORDS], crc;
+  const unsigned initial_writes = writes;
+  memset(flash, 0xff, sizeof(flash));
+  memset(metadata, 0xff, sizeof(metadata));
+  Reboot();
+  Servo_ResumeAfterFlash(SERVO_RUN);
+  Servo_SetCtrlMode(SERVO_CTRL_POSITION);
+  ReadStage(before, 1U);
+  Servo_SetPositionCmd(0.0f, 1.0f);
+  Servo_RenewCommandLease();
+  for (unsigned i = 0U; i < CFG_CTRL_HZ && !Servo_GetFault(); ++i) { Servo_OnCtrlIsr(); }
+  CHECK(Servo_GetFault() == SERVO_FAULT_CMD_TIMEOUT);
+  /* DISABLE 关桥但不清除故障。合法候选也必须拒收，且不改变原记录�?*/
+  (void)Servo_PauseForFlash();
+  StageAlignment(1.25f, 1U, &crc);
+  Frame(YP_CM_OP_PROFILE, YP_CM_PROFILE_COMMIT, 0U, crc, 1U);
+  CHECK(reply[0] == (YP_CM_OP_PROFILE | 0x80U) && reply[2] == YP_CM_ERR_FAULT);
+  CHECK(!pwm && writes == initial_writes && Servo_GetFault() == SERVO_FAULT_CMD_TIMEOUT);
+  ReadStage(after, 1U);
+  CHECK(memcmp(before, after, sizeof(before)) == 0);
+}
+
 static void TestPipelineCurrentGains(void)
 {
-  /* G4 历史参数、交换 d/q 电感和未限幅的对照组。 */
+  /* G4 历史参数、交�?d/q 电感和未限幅的对照组�?*/
   const float inductance[][2] = {{91e-6f, 123e-6f}, {123e-6f, 91e-6f}, {30e-6f, 40e-6f}};
   for (unsigned i = 0; i < sizeof(inductance) / sizeof(inductance[0]); ++i)
   {
@@ -1493,7 +1734,7 @@ static void TestPipelineCurrentGains(void)
     CHECK(fabsf(trial.cur_kp_q / s_lq - trial.cur_ki / s_rs) < 0.002f);
     if (i == 2U) { CHECK(fabsf(s_bw - 1000.0f) < 0.001f); }
 
-    /* 暂存仅写 q 轴比例，使用真实的提交、初始化和增益恢复路径。 */
+    /* 暂存仅写 q 轴比例，使用真实的提交、初始化和增益恢复路径�?*/
     ReadStage(words, 0U);
     words[PROFILE_W_FLAGS] = PROFILE_HAS_RL | PROFILE_HAS_CURRENT;
     words[PROFILE_W_RS] = Bits(s_rs);
@@ -1516,7 +1757,7 @@ static void TestPipelineCurrentGains(void)
 
 static void TestDynSpeed(void)
 {
-  /* 正反转均跨过多次环形缓冲回绕。清空后要再次收满 10 个点。 */
+  /* 正反转均跨过多次环形缓冲回绕。清空后要再次收�?10 个点�?*/
   const float speeds[] = {40.0f, -40.0f, 0.0f};
   for (unsigned i = 0U; i < sizeof(speeds) / sizeof(speeds[0]); ++i)
   {
@@ -1533,7 +1774,7 @@ static void TestDynSpeed(void)
 
 static void TestDynWindow(void)
 {
-  /* 恒加速度 100 rad/s²，Iq 每秒增长 10 A。首尾差分速度对应 5.5 和 20.5 ms。 */
+  /* 恒加速度 100 rad/s²，Iq 每秒增长 10 A。首尾差分速度对应 5.5 �?20.5 ms�?*/
   BeginDyn();
   s_have_i = 1U;
   s_torque = 1;
@@ -1545,18 +1786,18 @@ static void TestDynWindow(void)
     if (DynSpeedReady()) { NoteDyn(wm, 1); }
     if (k < Ms(25U)) { CHECK(s_ls_n == 0U); }
   }
-  /* 15 ms 内平均速度 11.3 rad/s，电流按每个 PWM 间隔的右端点积分。 */
+  /* 15 ms 内平均速度 11.3 rad/s，电流按每个 PWM 间隔的右端点积分�?*/
   const float charge = 0.015f * 10.0f * (0.013f + 0.5f * CFG_PWM_DT_S);
   CHECK(s_ls_n == 1U && s_win_points == 1U);
   CHECK(fabsf(s_ls_b[0] - 0.15f * charge) < 1.0e-7f);
   CHECK(fabsf(s_ls_b[1] - 11.3f * 0.015f / 0.20f * charge) < 1.0e-7f);
   CHECK(fabsf(s_ls_b[2] - 0.75f * charge) < 1.0e-7f);
-  /* 采样中途回落到速度门槛以下，已经开启的窗口必须作废。 */
+  /* 采样中途回落到速度门槛以下，已经开启的窗口必须作废�?*/
   s_ticks = Ms(25U) + 1U;
   (void)DynSpeed(0.0f);
   CHECK(DynExcite(2.0f) == 0U && s_win_points == 0U);
 
-  /* 电流漏采一拍，速度不断流。满 9 ms 的有效积分历史后才可重新开窗。 */
+  /* 电流漏采一拍，速度不断流。满 9 ms 的有效积分历史后才可重新开窗�?*/
   BeginDyn();
   for (uint32_t k = 1U; k <= Ms(20U); ++k)
   {
@@ -1569,7 +1810,7 @@ static void TestDynWindow(void)
     }
   }
   CHECK(s_win_points == 1U);
-  /* 首个有效窗口的最后一点正好达到滑行切换速度。 */
+  /* 首个有效窗口的最后一点正好达到滑行切换速度�?*/
   for (uint32_t k = 1U; k <= Ms(15U); ++k)
   {
     s_ticks = Ms(20U) + k;
@@ -1581,7 +1822,7 @@ static void TestDynWindow(void)
 
 static void TestPipelineDyn(uint8_t locked, int8_t torque_dir)
 {
-  /* 6006 用一组历史候选参数，起步按 705 mA 测试边界。 */
+  /* 6006 用一组历史候选参数，起步�?705 mA 测试边界�?*/
   const uint8_t is6006 = CFG_MOTOR_MODEL == 6006U;
   const float breakaway = is6006 ? 0.705f : (CFG_MOTOR_MODEL == 6012U ? 0.80f : 0.35f);
   const float inertia = is6006 ? 0.0000673f : 0.00018f;
@@ -1610,7 +1851,7 @@ static void TestPipelineDyn(uint8_t locked, int8_t torque_dir)
     if (s_dyn_round == 0U && previous > 0.0f) { max_step = fmaxf(max_step, cmd - previous); }
     previous = cmd;
 
-    /* 力矩指令和机械方程按正方向，电流与电压采样按实际 q 轴方向。 */
+    /* 力矩指令和机械方程按正方向，电流与电压采样按实际 q 轴方向�?*/
     iq += 0.25f * (cmd - iq);
     if (!locked && (speed != 0.0f || fabsf(iq) >= breakaway))
     {
@@ -1672,16 +1913,19 @@ int main(void)
 {
   memset(flash, 0xff, sizeof(flash));
   memset(metadata, 0xff, sizeof(metadata));
+  TestPipelineSettle();
+  if (BOARD_ID == YP_BOARD_YH_JM2)
+  {
+    TestJm2Defaults();
+    TestJm2Inductance();
+    TestJm2StartupMotion();
+    TestJm2StopWindows();
+  }
   TestDynSpeed();
   TestDynWindow();
   TestPipelineDyn(1U, 1);
   TestPipelineDyn(0U, 1);
   TestPipelineDyn(0U, -1);
-#ifdef TEST_PIPELINE_DYN_ONLY
-  TestPipelineCurrentGains();
-  printf("pipeline dynamics: %u checks passed\n", checks);
-  return 0;
-#endif
   TestNonFiniteInputs();
   TestGuards();
   TestStorage();
@@ -1705,6 +1949,8 @@ int main(void)
   TestPositionEnvelope();
   TestPositionProportional();
   TestPipelineCurrentGains();
+  TestPipelineSaveOffsets();
+  TestSaveAfterCommandTimeout();
   printf("commissioning: %u checks passed\n", checks);
   return 0;
 }

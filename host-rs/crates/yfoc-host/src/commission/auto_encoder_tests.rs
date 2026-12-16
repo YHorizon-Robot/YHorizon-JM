@@ -140,6 +140,14 @@ impl CanBus for AutoEncoderBus<'_> {
             self.reply = Some(ack);
             return Ok(());
         }
+        if frame.data[0] == yfoc_protocol::CMD_GET_STATUS {
+            assert!(self.scenario == Scenario::SavedButApplyFailed);
+            self.reply = Some(Frame {
+                id: yfoc_protocol::ids(MOTOR_NODE).status,
+                data: [yfoc_protocol::STATE_FAULT, yfoc_protocol::FAULT_ENCODER as u8, 0, 0, 0, 0, 0, 0],
+            });
+            return Ok(());
+        }
         let [op, seq, arg, variant, a, b, c, d] = frame.data;
         let mut reply = [op, seq, 0, 0, 0, 0, 0, 0];
         match (op, arg) {
@@ -432,9 +440,9 @@ fn encoder_auto_reads_back_flash_but_reports_lost_application_confirmation() {
 fn encoder_auto_reports_an_explicit_fault_even_when_flash_was_written() {
     let cancel = AtomicBool::new(false);
     let mut bus = AutoEncoderBus::new(Scenario::SavedButApplyFailed, &cancel);
-    assert!(run_auto(&mut bus)
-        .unwrap_err()
-        .contains("驱动故障或传感器未就绪"));
+    let error = run_auto(&mut bus).unwrap_err();
+    assert!(error.contains("驱动故障或传感器未就绪") && error.contains("ENCODER_FAULT"));
+    assert!(error.contains("回读与提交值一致") && error.contains("应用未确认"));
     assert_eq!(bus.commits, 1);
     assert_eq!(bus.readback_words, WORDS);
     assert_eq!(bus.saved[15], HARMONIC_MAGIC);

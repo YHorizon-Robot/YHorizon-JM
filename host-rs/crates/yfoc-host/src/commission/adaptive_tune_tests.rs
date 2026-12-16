@@ -757,6 +757,9 @@ struct AutoPipelineBus {
     pipe: Option<u8>,
     outer_page: bool,
     outer_reply: [u16; 3],
+    reject_commit: bool,
+    status_queries: usize,
+    readback_words: usize,
     runs: Vec<(u8, u8, i16, u32)>,
 }
 
@@ -771,6 +774,7 @@ impl AutoPipelineBus {
             inner,
             truncate_ff: false, stall_with_ff: false, oscillating_hold: false, oscillate_once: false, miss_first_hold: false, voltage_loop: false, improves_ff: true, pipe: None,
             outer_page: false, outer_reply: [0; 3], runs: Vec::new(),
+            reject_commit: false, status_queries: 0, readback_words: 0,
         }
     }
 
@@ -867,8 +871,31 @@ impl CanBus for AutoPipelineBus {
             }
             self.runs.push((a, b, goal, ff_ma(&self.inner.staged)));
         }
+        if op == READ && self.inner.commits > 0 { self.readback_words += 1; }
         match (op, a) {
-            (INFO, 0) => reply[2..].copy_from_slice(&[1, 1, (if self.voltage_loop { 8 } else { 12 }) | u8::from(self.inner.saved[0] & HAS_ENC != 0), 14, 0, 0]),
+            (INFO, 0) => {
+                let info = &self.inner.info;
+                let caps = (if self.voltage_loop { 8 } else { 12 })
+                    | u8::from(self.inner.saved[0] & HAS_ENC != 0)
+                    | if info.dual { INFO_DUAL } else { 0 };
+                reply[2..].copy_from_slice(&[1, info.board, caps, info.pole_hint, info.teeth[0], info.teeth[1]]);
+            }
+            (PROFILE, PROFILE_COMMIT) if self.reject_commit => {
+                assert_ne!(self.inner.staged, self.inner.saved);
+                self.inner.commits += 1;
+                reply[0] |= OP_ERROR;
+                reply[2] = ERR_FAULT;
+            }
+            (yfoc_protocol::CMD_GET_STATUS, _) => {
+                assert!(self.reject_commit && self.inner.commits == 1);
+                self.status_queries += 1;
+                let [lo, hi] = yfoc_protocol::FAULT_CMD_TIMEOUT.to_le_bytes();
+                self.inner.reply = Some(Frame {
+                    id: yfoc_protocol::ids(1).status,
+                    data: [yfoc_protocol::STATE_FAULT, lo, hi, 0, 0, 0, 0, 0],
+                });
+                return Ok(());
+            }
             (INFO, 4) => {
                 for (slot, mv) in reply[2..].chunks_exact_mut(2).zip([550_u16, 350, 700]) {
                     slot.copy_from_slice(&mv.to_le_bytes());
@@ -1749,6 +1776,10 @@ fn ordinary_save_checks_all_words_and_handles_commit_ambiguity_without_retry() {
         fn send(&mut self, frame: &Frame) -> Result<(), CanError> {
             let op = frame.data[0];
             let arg = frame.data[2];
+            if op == yfoc_protocol::CMD_GET_STATUS {
+                assert_eq!(self.mode, 3, "只有驱动故障需要查询节点状态");
+                return Err(CanError::new("状态查询断线"));
+            }
             if op == PROFILE && arg == 0 && self.inner.commits > 0 && self.mode == 5 {
                 return Err(CanError::new("提交后断线"));
             }
@@ -1805,17 +1836,19 @@ fn ordinary_save_checks_all_words_and_handles_commit_ambiguity_without_retry() {
                 assert_eq!(bus.inner.saved, after);
             }
             2 => {
-                assert!(result.unwrap_err().contains("未确认保存成功"));
+                let error = result.unwrap_err();
+                assert!(error.contains("固件错误码 8") && error.contains("回读仍为原参数"));
                 assert_eq!(bus.inner.saved, before);
                 assert_eq!(bus.readback_words, WORDS);
             }
             3 => {
                 let error = result.unwrap_err();
                 assert!(error.contains("驱动故障") && error.contains("应用未确认"));
+                assert!(error.contains("状态查询断线"));
                 assert_eq!(bus.inner.saved, after);
                 assert_eq!(bus.readback_words, WORDS);
             }
-            4 => assert!(result.unwrap_err().contains("完整参数回读")),
+            4 => assert!(result.unwrap_err().contains("与提交值和原参数均不同")),
             5 => assert!(result.unwrap_err().contains("提交后断线")),
             7 => { assert!(result.is_err()); assert_eq!(bus.inner.saved, before); }
             _ => unreachable!(),
@@ -1968,6 +2001,36 @@ fn auto_save_rejects_a_different_joint_or_inner_loop() {
     bus.voltage_loop = true;
     assert!(execute(&mut bus, Action::Save(candidate), &cancel, |_| {}).unwrap_err().contains("电流内环"));
     assert_eq!(bus.inner.commits, 0);
+}
+
+#[test]
+fn jm2_ui_commit_fault_reads_status_once_and_compares_the_original_profile() {
+    for auto_save in [false, true] {
+        let mut bus = AutoPipelineBus::fresh();
+        bus.reject_commit = true;
+        bus.inner.info.board = yfoc_protocol::BOARD_YH_JM2;
+        bus.inner.info.gear = 240.0 / 7.0;
+        bus.inner.info.dual = true;
+        bus.inner.info.teeth = [30, 31];
+        bus.inner.info.cpr = 65536.0;
+        let before = bus.inner.saved;
+        let cancel = AtomicBool::new(false);
+        let action = Action::Run { node: 1, step: Step::Auto, excitation: EncoderExcitation::default() };
+        let result = execute_ui(&mut bus, action, auto_save, &cancel, |_| {});
+        let error = if auto_save {
+            result.unwrap_err()
+        } else {
+            let candidate = result.unwrap().candidate.unwrap();
+            execute_ui(&mut bus, Action::Save(candidate), false, &cancel, |_| {}).unwrap_err()
+        };
+        assert!(error.contains("操作码 0x37") && error.contains("固件错误码 5"), "{error}");
+        assert!(error.contains("COMMAND_TIMEOUT") && error.contains("0x0080"), "{error}");
+        assert!(error.contains("回读仍为原参数") && error.contains("未确认保存成功"), "{error}");
+        assert_eq!(bus.inner.commits, 1);
+        assert_eq!(bus.status_queries, 1);
+        assert_eq!(bus.readback_words, WORDS);
+        assert_eq!(bus.inner.saved, before);
+    }
 }
 
 #[test]

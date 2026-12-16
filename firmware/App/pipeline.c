@@ -163,6 +163,15 @@ static uint32_t s_l_n;
 static int8_t s_square;
 static uint32_t s_edge;
 static float s_i_edge;
+#if CFG_TUNE_L_INTEGRAL
+static struct
+{
+  float prev_i, flux;
+  float pos_di, pos_flux;
+  float total_di;
+  uint8_t valid;
+} s_l_window;
+#endif
 static uint8_t s_have_i;
 static float s_id, s_iq;
 static float s_vd, s_vq;
@@ -324,6 +333,42 @@ static void NoteCurrent(void)
 static void NoteL(uint8_t q_axis)
 {
   const float current = (q_axis != 0U) ? s_iq : s_id;
+#if CFG_TUNE_L_INTEGRAL
+  /* PWM 预装、ADC 采样及下一拍消费有延迟。跳过首周期和翻转后的前 4 拍，
+   * 在半周的 3/4 处结束，避免只用接近稳态的末端小斜率。 */
+  const uint32_t at = s_ticks - s_edge;
+  const uint32_t end = 3U * s_half / 4U;
+  if (s_ticks < 2U * s_half || at < 4U || at > end) { return; }
+  if (at == 4U)
+  {
+    if (s_square > 0) { s_l_window.pos_di = 0.0f; }
+    s_l_window.valid = s_have_i;
+    s_i_edge = current;
+    s_l_window.prev_i = current;
+    s_l_window.flux = 0.0f;
+    return;
+  }
+  if (!s_have_i) { s_l_window.valid = 0U; }
+  if (!s_l_window.valid) { return; }
+  s_l_window.flux += (s_v_cmd - 0.5f * s_rs * (s_l_window.prev_i + current)) * CFG_PWM_DT_S;
+  s_l_window.prev_i = current;
+  if (at != end) { return; }
+
+  /* L·Δi = ∫(v − R·i)dt。正负两窗相减抵消恒定偏置，先累加后相除。 */
+  const float di = current - s_i_edge;
+  if (s_square > 0)
+  {
+    s_l_window.pos_di = di;
+    s_l_window.pos_flux = s_l_window.flux;
+  }
+  else if (s_l_window.pos_di > 0.05f && di < -0.05f &&
+           s_l_window.pos_flux > 0.0f && s_l_window.flux < 0.0f)
+  {
+    s_l_window.total_di += s_l_window.pos_di - di;
+    s_l_sum += s_l_window.pos_flux - s_l_window.flux;
+    s_l_n++;
+  }
+#else
   const uint32_t sample = s_edge + s_half - 4U;
   const uint32_t score = s_edge + s_half - 1U;
   if (s_half < 4U) { return; }
@@ -338,6 +383,7 @@ static void NoteL(uint8_t q_axis)
     s_l_sum += l;
     s_l_n++;
   }
+#endif
 }
 
 static uint8_t FinishRs(void)
@@ -353,7 +399,12 @@ static uint8_t FinishRs(void)
 static uint8_t FinishL(float *out)
 {
   if (s_l_n < 4U) { return YP_CM_ERR_DATA; }
+#if CFG_TUNE_L_INTEGRAL
+  if (!(s_l_window.total_di > 0.0f)) { return YP_CM_ERR_DATA; }
+  *out = s_l_sum / s_l_window.total_di;
+#else
   *out = s_l_sum / (float)s_l_n;
+#endif
   return OkNum(*out, PROFILE_L_MIN, PROFILE_L_MAX) ? 0U : YP_CM_ERR_DATA;
 }
 
@@ -378,6 +429,12 @@ static float InductanceVolts(void)
  */
 static void ArmSquare(void)
 {
+  s_l_n = 0U;
+  s_l_sum = 0.0f;
+  s_square = 0;
+#if CFG_TUNE_L_INTEGRAL
+  memset(&s_l_window, 0, sizeof(s_l_window));
+#endif
   const float inj = InductanceVolts();
   float half = 0.30f * CFG_MOTOR_L_H / fmaxf(inj, 1.0e-4f);
   float freq = 1.0f / (2.0f * half);
@@ -783,6 +840,23 @@ static void DynClearSpeed(void)
   s_dyn_charge = 0.0f;
   s_charge_ticks = 0U;
   s_win_points = 0U;
+}
+
+/**
+ * @brief 静止检查与联合辨识不同时运行，复用同一位置缓冲。不同停靠点不能跨段差分。
+ *        自检和零偏连续监视位移，其他阶段须收满差分窗口才开始计停稳时间。
+ */
+static float SettleSpeed(float motor_rad, float motor_speed)
+{
+  if (!CFG_TUNE_SETTLE_DIFF) { return motor_speed; }
+  if (s_phase <= PH_ALIGN || ((s_phase == PH_ZERO || s_phase == PH_FINE_D) && s_sub == 0U))
+  {
+    if (s_ticks == 0U && s_phase != PH_OFFSET) { DynClearSpeed(); }
+    const float speed = DynSpeed(motor_rad);
+    if (s_phase > PH_OFFSET && !DynSpeedReady()) { return INFINITY; }
+    return speed;
+  }
+  return motor_speed;
 }
 
 /**
@@ -1342,7 +1416,7 @@ uint8_t Pipeline_Prepare(uint16_t outer_deci_hz)
   {
     s_temp = 0.0f;
   }
-  s_v_hi = Foc_Clamp(0.70f * CFG_MOTOR_R_OHM, 0.08f, 0.15f * s_vbus);
+  s_v_hi = Foc_Clamp(CFG_TUNE_RS_A * CFG_MOTOR_R_OHM, 0.08f, 0.15f * s_vbus);
   s_v_lo = 0.5f * s_v_hi;
   s_ilock = Foc_Clamp(0.25f * CFG_MOTOR_RATED_A, 0.25f, 2.0f);
   s_we = (float)CFG_POLE_PAIRS * FOC_TWO_PI / PIPE_REV_S;
@@ -1355,8 +1429,7 @@ uint8_t Pipeline_Start(void)
   Servo_SetLowSideZero();
   s_started = 1U;
   s_finished = 0U;
-  s_ui = 1U;
-  s_phase = PH_SETTLE;
+  Enter(PH_SETTLE, 1U);
   return 0U;
 }
 
@@ -1424,14 +1497,20 @@ uint8_t Pipeline_OnPwm(uint16_t raw, float motor_rad, float motor_speed)
     s_origin = motor_rad;
     s_have_origin = 1U;
   }
+  const float settle_speed = SettleSpeed(motor_rad, motor_speed);
   if (s_phase <= PH_OFFSET)
   {
-    if (fabsf(motor_rad - s_origin) > 0.05f || fabsf(motor_speed) > 0.8f) { return YP_CM_ERR_TRAVEL; }
+    if (fabsf(motor_rad - s_origin) > 0.05f || fabsf(settle_speed) > 0.8f) { return YP_CM_ERR_TRAVEL; }
   }
   else
   {
     error = GuardMotion(motor_rad, motor_speed);
     if (error != 0U) { return error; }
+#ifdef CFG_TUNE_RS_LIMIT_A
+    if (s_phase >= PH_ALIGN && s_phase <= PH_RES_HI && s_have_i &&
+        s_id * s_id + s_iq * s_iq > CFG_TUNE_RS_LIMIT_A * CFG_TUNE_RS_LIMIT_A)
+    { return YP_CM_ERR_CURRENT_LIMIT; }
+#endif
   }
   if (s_job != JOB_NONE)
   {
@@ -1457,7 +1536,7 @@ uint8_t Pipeline_OnPwm(uint16_t raw, float motor_rad, float motor_speed)
     case PH_ALIGN:
       /** @note 转子若停在反向平衡点附近，起步力矩近 0，要等它真正停稳再测电阻。 */
       if (s_ticks == 1U) { s_calm = 0U; }
-      if (fabsf(motor_speed) <= 0.8f) { if (s_calm < 65535U) { s_calm++; } }
+      if (fabsf(settle_speed) <= 0.8f) { if (s_calm < 65535U) { s_calm++; } }
       else { s_calm = 0U; }
       if (s_ticks >= Ms(150U) && s_calm >= (uint16_t)Ms(50U))
       {
@@ -1482,9 +1561,6 @@ uint8_t Pipeline_OnPwm(uint16_t raw, float motor_rad, float motor_speed)
       {
         error = FinishRs();
         if (error != 0U) { return error; }
-        s_l_sum = 0.0f;
-        s_l_n = 0U;
-        s_square = 0;
         ArmSquare();
         Enter(PH_LD, 2U);
       }
@@ -1579,7 +1655,7 @@ uint8_t Pipeline_OnPwm(uint16_t raw, float motor_rad, float motor_speed)
         }
         break;
       }
-      if (fabsf(motor_speed) < 0.25f) { s_zero_calm++; }
+      if (fabsf(settle_speed) < 0.25f) { s_zero_calm++; }
       else { s_zero_calm = 0U; }
       if (s_zero_calm < Ms(50U) && s_ticks < Ms(1200U)) { break; }
       if (s_zero_calm < Ms(50U)) { return YP_CM_ERR_ZERO; }
@@ -1617,9 +1693,6 @@ uint8_t Pipeline_OnPwm(uint16_t raw, float motor_rad, float motor_speed)
         Servo_SetForcedCurrent(0.0f, 0.0f, Foc_EncoderGetElectrical(Servo_GetEncoder()), 0.0f);
         error = SetAlignment(s_pp, s_dir, s_offset, s_torque);
         if (error != 0U) { return error; }
-        s_l_sum = 0.0f;
-        s_l_n = 0U;
-        s_square = 0;
         Enter(PH_FINE_D, 5U);
       }
       break;
@@ -1627,13 +1700,10 @@ uint8_t Pipeline_OnPwm(uint16_t raw, float motor_rad, float motor_speed)
     case PH_FINE_D:
       if (s_sub == 0U)
       {
-        const uint8_t stopped = WaitStopped(motor_speed);
+        const uint8_t stopped = WaitStopped(settle_speed);
         if (stopped == 2U) { return YP_CM_ERR_DATA; }
         if (stopped == 1U)
         {
-          s_l_sum = 0.0f;
-          s_l_n = 0U;
-          s_square = 0;
           ArmSquare();
           s_sub = 1U;
           s_ticks = 0U;
@@ -1646,9 +1716,6 @@ uint8_t Pipeline_OnPwm(uint16_t raw, float motor_rad, float motor_speed)
       {
         error = FinishL(&s_ld);
         if (error != 0U) { return error; }
-        s_l_sum = 0.0f;
-        s_l_n = 0U;
-        s_square = 0;
         ArmSquare();
         Enter(PH_FINE_Q, 5U);
       }

@@ -4,7 +4,7 @@
 //! 直接电流停止或断开时同步发 0 A；普通运控停止只停发。
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use yfoc_can::{CanBus, Frame};
 use yfoc_protocol::{
@@ -1151,12 +1151,59 @@ impl BusSession {
         self.send_frame(bus, Frame { id: CAN_BROADCAST, data: pack_mgmt(CMD_DISABLE, 0, 0) }, now_us)
     }
 
+    /// 读取完整参数期间 CAN 线程不能续发实时目标。先停止本会话控制的节点，
+    /// 不向空闲节点或其他控制器的节点广播。全部关桥帧发完后再等应答。
+    pub fn stop_for_profile_read(&mut self, bus: &mut dyn CanBus, now_us: u64) -> Result<(), String> {
+        let active: Vec<_> = self.devices.iter().filter_map(|(&id, dev)| {
+            let stopping = dev.outbox.iter().any(|f| f.id == ids(id).mgmt && f.data[0] == CMD_DISABLE);
+            (dev.cyclic.is_some() || dev.direct_current || matches!(dev.setup_done, SetupDone::Drive(_))
+                || stopping).then_some(id)
+        }).collect();
+        if active.is_empty() { return Ok(()); }
+        let mut pending = BTreeMap::new();
+        for id in active {
+            let stopped = self.stop_device(id, bus, now_us);
+            let seq = self.next_seq();
+            let frame = Frame { id: ids(id).mgmt, data: pack_mgmt(CMD_DISABLE, seq, 0) };
+            self.send_frame(bus, frame, now_us)?;
+            // 同一轮事件中先点击“停止”时，用本次带回执的关桥替代排队的关桥。
+            if let Some(dev) = self.devices.get_mut(&id) {
+                dev.outbox.retain(|f| !(f.id == frame.id && f.data[0] == CMD_DISABLE));
+            }
+            stopped?;
+            pending.insert(ids(id).ack, (id, seq));
+        }
+        let deadline = Instant::now() + Duration::from_millis(150);
+        while !pending.is_empty() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() { break; }
+            let Some(frame) = bus.recv_timeout(remaining).map_err(|e| e.message)? else { break };
+            self.handle_rx(frame, now_us);
+            let Some(&(id, seq)) = pending.get(&frame.id) else { continue };
+            let ack = unpack_ack(&frame.data);
+            if ack.cmd != CMD_DISABLE || ack.seq != seq { continue; }
+            if ack.result != 0 || ack.fault != 0 {
+                return Err(format!("节点 {id} 关桥应答 {}，故障 {}，未读取参数", ack.result_name, ack.fault_name));
+            }
+            pending.remove(&frame.id);
+        }
+        if let Some((id, _)) = pending.values().next() {
+            return Err(format!("节点 {id} 未确认关桥，未读取参数"));
+        }
+        self.log("已停止手动循环并确认关桥，开始读取参数");
+        Ok(())
+    }
+
     fn stop_device(&mut self, id: u8, bus: &mut dyn CanBus, now_us: u64) -> Result<(), String> {
         let Some(dev) = self.devices.get_mut(&id) else {
             return Ok(());
         };
         if dev.setup_wait.is_some() || !dev.setup.is_empty() {
             dev.lease_ms = None;
+        }
+        // 取消尚在发件箱中的握手帧，避免长操作返回后重新切换控制模式。
+        if let Some(wait) = &dev.setup_wait {
+            dev.outbox.retain(|f| !(f.id == ids(id).mgmt && f.data[0] == wait.cmd && f.data[1] == wait.seq));
         }
         dev.setup.clear();
         dev.setup_wait = None;
@@ -2317,6 +2364,104 @@ mod tests {
         session.poll(50, &mut bus);
         assert!(session.scope.has_channel(1, crate::scope::Channel::Id));
         assert!(!session.scope.has_channel(1, crate::scope::Channel::Pos));
+    }
+
+    #[test]
+    fn profile_read_stops_position_before_blocking_and_does_not_restart_it() {
+        let (mut session, mut bus) = fresh();
+        negotiate_node(&mut session, &mut bus, 1, 0, 0, 0);
+        negotiate_node(&mut session, &mut bus, 2, 0, 0, 1);
+        let target = Target::Position { pos: -2.15, max_vel: 20.0, rate: 200.0 };
+        let dev = session.devices.get_mut(&1).unwrap();
+        dev.mode = Some(MODE_POSITION);
+        dev.lease_ms = Some(40);
+        session.command(Command::Select(1), 10, &mut bus).unwrap();
+        session.command(Command::Drive(target), 10, &mut bus).unwrap();
+        session.poll(10, &mut bus);
+        assert!(bus.sent.iter().any(|f| f.id == ids(1).pos));
+        session.command(Command::Select(2), 11, &mut bus).unwrap();
+        bus.sent.clear();
+        let seq = session.seq;
+        bus.inbox.push_back(ack(2, CMD_DISABLE, seq, 0));
+        bus.inbox.push_back(ack(1, CMD_DISABLE, seq.wrapping_sub(1), 0));
+        bus.inbox.push_back(ack(1, CMD_DISABLE, seq, 0));
+        session.stop_for_profile_read(&mut bus, 12).unwrap();
+        assert_eq!(bus.sent.len(), 1);
+        assert_eq!(bus.sent[0].id, ids(1).mgmt);
+        assert_eq!(bus.sent[0].data, pack_mgmt(CMD_DISABLE, seq, 0));
+        session.poll(350_000, &mut bus); // 读参数耗时超过 40 ms
+        assert!(!bus.sent.iter().any(|f| is_realtime(f.id)));
+        assert!(session.devices[&1].cyclic.is_none());
+        bus.sent.clear();
+        session.stop_for_profile_read(&mut bus, 360_000).unwrap();
+        assert!(bus.sent.is_empty());
+    }
+
+    #[test]
+    fn profile_read_flushes_queued_stop_only_once() {
+        let (mut session, mut bus) = fresh();
+        negotiate_node(&mut session, &mut bus, 1, 0, 0, 0);
+        session.command(Command::Select(1), 10, &mut bus).unwrap();
+        session.command(Command::Stop, 11, &mut bus).unwrap();
+        bus.sent.clear();
+        bus.inbox.push_back(ack(1, CMD_DISABLE, session.seq, 0));
+        session.stop_for_profile_read(&mut bus, 12).unwrap();
+        assert_eq!(bus.sent.len(), 1);
+        session.poll(350_000, &mut bus);
+        assert_eq!(bus.sent.iter().filter(|f| f.id == ids(1).mgmt && f.data[0] == CMD_DISABLE).count(), 1);
+    }
+
+    #[test]
+    fn profile_read_cancels_pending_drive_and_requires_matching_disable_ack() {
+        let (mut session, mut bus) = fresh();
+        negotiate_node(&mut session, &mut bus, 1, 0, 0, 0);
+        session.command(vel(1.0, 200.0), 10, &mut bus).unwrap();
+        let setup = session.devices[&1].setup_wait.as_ref().unwrap();
+        let late = ack(1, setup.cmd, setup.seq, 0);
+        bus.sent.clear();
+        bus.inbox.push_back(ack(1, CMD_DISABLE, session.seq.wrapping_sub(1), 0));
+        assert!(session.stop_for_profile_read(&mut bus, 11).is_err());
+        bus.inbox.push_back(late);
+        session.poll(12, &mut bus);
+        assert!(!bus.sent.iter().any(|f| is_realtime(f.id)
+            || (f.id == ids(1).mgmt && matches!(f.data[0], CMD_SET_CMD_TIMEOUT | CMD_SET_MODE))));
+        assert!(session.devices[&1].cyclic.is_none());
+    }
+
+    #[test]
+    fn profile_read_zeroes_direct_current_and_aborts_on_disable_rejection() {
+        let (mut session, mut bus) = fresh();
+        negotiate(&mut session, &mut bus, 0);
+        session.command(cur(0.2), 10, &mut bus).unwrap();
+        let now = settle(&mut session, &mut bus, 10);
+        bus.sent.clear();
+        let seq = session.seq;
+        bus.inbox.push_back(ack(1, CMD_DISABLE, seq, 1));
+        assert!(session.stop_for_profile_read(&mut bus, now + 1).is_err());
+        assert_eq!(bus.sent, [
+            Frame { id: ids(1).iq_cmd, data: [0; 8] },
+            Frame { id: ids(1).mgmt, data: pack_mgmt(CMD_DISABLE, seq, 0) },
+        ]);
+        assert!(!session.devices[&1].direct_current);
+        assert!(session.devices[&1].cyclic.is_none());
+    }
+
+    #[test]
+    fn profile_read_sends_all_disables_before_waiting_and_checks_faults() {
+        let (mut session, mut bus) = fresh();
+        for id in 1..=2 {
+            negotiate_node(&mut session, &mut bus, id, 0, 0, 0);
+            session.start_cyclic(id, CyclicKind::Velocity, 1, ids(id).vel, [0; 8], 200.0);
+        }
+        bus.sent.clear();
+        let mut fault = ack(1, CMD_DISABLE, session.seq, 0);
+        fault.data[4] = 0x80;
+        bus.inbox.push_back(fault);
+        let err = session.stop_for_profile_read(&mut bus, 2).unwrap_err();
+        assert!(err.contains("COMMAND_TIMEOUT"));
+        assert_eq!(bus.sent.len(), 2);
+        assert!(bus.sent.iter().all(|f| f.data[0] == CMD_DISABLE));
+        assert!(session.devices.values().all(|d| d.cyclic.is_none()));
     }
 
     #[test]

@@ -35,6 +35,7 @@
 /* This file refers the CMSIS standard, some adjustments are made according to GigaDevice chips */
 
 #include "gd32f30x.h"
+#include "clock_diag.h"
 
 /* system frequency define */
 #define __IRC8M           (IRC8M_VALUE)            /* internal 8 MHz RC oscillator frequency */
@@ -892,33 +893,59 @@ static void system_clock_108m_hxtal(void)
 }
 
 #elif defined (__SYSTEM_CLOCK_120M_PLL_HXTAL)
+static void clock_dwt_open(void)
+{
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+    DWT->CYCCNT = 0U;
+    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+}
+
+static uint8_t clock_wait_bit(volatile uint32_t *reg, uint32_t mask, uint32_t limit_cyc)
+{
+    uint32_t start = DWT->CYCCNT;
+    uint32_t spins = 0U;
+
+    while (((*reg & mask) == 0U) &&
+           ((DWT->CYCCNT - start) < limit_cyc) &&
+           (spins < 200000U))
+    {
+        spins++;
+    }
+    return ((*reg & mask) != 0U) ? 1U : 0U;
+}
+
+static void clock_boot_fail(uint32_t hxtal_cycles, uint8_t hxtal_ok)
+{
+    RCU_CTL &= ~RCU_CTL_PLLEN;
+    ClockDiag_BootSet(hxtal_cycles, hxtal_ok, 0U, CLOCK_DIAG_SRC_IRC8M);
+}
+
 /*!
     \brief      configure system clock by PLL from HXTAL
                 8MHz : SYSCLK = (HXTAL/2)*30 = 120MHz
                 32MHz: SYSCLK = (HXTAL/2)*7  = 112MHz
+                HXTAL/PLL failure stays on IRC8M and records ClockDiag.
     \param[in]  none
     \param[out] none
     \retval     none
 */
 static void system_clock_120m_hxtal(void)
 {
-    uint32_t timeout = 0U;
-    uint32_t stab_flag = 0U;
+    uint32_t start_cyc;
+    uint32_t hxtal_cycles;
     __IO uint32_t reg_temp;
 
-    /* enable HXTAL */
+    /* Time the crystal on IRC8M. A dead or dry joint must not spin forever,
+       or the factory test never reaches RTT. */
+    clock_dwt_open();
     RCU_CTL |= RCU_CTL_HXTALEN;
+    start_cyc = DWT->CYCCNT;
+    (void)clock_wait_bit((volatile uint32_t *)&RCU_CTL, RCU_CTL_HXTALSTB, CLOCK_DIAG_HXTAL_FAIL_CYC);
+    hxtal_cycles = DWT->CYCCNT - start_cyc;
 
-    /* wait until HXTAL is stable or the startup time is longer than HXTAL_STARTUP_TIMEOUT */
-    do{
-        timeout++;
-        stab_flag = (RCU_CTL & RCU_CTL_HXTALSTB);
-    }while((0U == stab_flag) && (HXTAL_STARTUP_TIMEOUT != timeout));
-
-    /* if fail */
     if(0U == (RCU_CTL & RCU_CTL_HXTALSTB)){
-        while(1){
-        }
+        clock_boot_fail(hxtal_cycles, 0U);
+        return;
     }
 
     RCU_APB1EN |= RCU_APB1EN_PMUEN;
@@ -967,18 +994,23 @@ static void system_clock_120m_hxtal(void)
     /* enable PLL */
     RCU_CTL |= RCU_CTL_PLLEN;
 
-    /* wait until PLL is stable */
-    while(0U == (RCU_CTL & RCU_CTL_PLLSTB)){
+    if (0U == clock_wait_bit((volatile uint32_t *)&RCU_CTL, RCU_CTL_PLLSTB, CLOCK_DIAG_PLL_FAIL_CYC)){
+        clock_boot_fail(hxtal_cycles, 1U);
+        return;
     }
 
     /* enable the high-drive to extend the clock frequency to 120 MHz */
     PMU_CTL |= PMU_CTL_HDEN;
-    while(0U == (PMU_CS & PMU_CS_HDRF)){
+    if (0U == clock_wait_bit((volatile uint32_t *)&PMU_CS, PMU_CS_HDRF, CLOCK_DIAG_PLL_FAIL_CYC)){
+        clock_boot_fail(hxtal_cycles, 1U);
+        return;
     }
 
     /* select the high-drive mode */
     PMU_CTL |= PMU_CTL_HDS;
-    while(0U == (PMU_CS & PMU_CS_HDSRF)){
+    if (0U == clock_wait_bit((volatile uint32_t *)&PMU_CS, PMU_CS_HDSRF, CLOCK_DIAG_PLL_FAIL_CYC)){
+        clock_boot_fail(hxtal_cycles, 1U);
+        return;
     }
 
     reg_temp = RCU_CFG0;
@@ -987,9 +1019,15 @@ static void system_clock_120m_hxtal(void)
     reg_temp |= RCU_CKSYSSRC_PLL;
     RCU_CFG0 = reg_temp;
 
-    /* wait until PLL is selected as system clock */
-    while(0U == (RCU_CFG0 & RCU_SCSS_PLL)){
+    if (0U == clock_wait_bit((volatile uint32_t *)&RCU_CFG0, RCU_SCSS_PLL, CLOCK_DIAG_PLL_FAIL_CYC)){
+        reg_temp = RCU_CFG0;
+        reg_temp &= ~RCU_CFG0_SCS;
+        RCU_CFG0 = reg_temp;
+        clock_boot_fail(hxtal_cycles, 1U);
+        return;
     }
+
+    ClockDiag_BootSet(hxtal_cycles, 1U, 1U, CLOCK_DIAG_SRC_PLL);
 }
 #endif /* __SYSTEM_CLOCK_IRC8M */
 

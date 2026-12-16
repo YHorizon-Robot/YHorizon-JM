@@ -311,18 +311,13 @@ pub(super) fn feedback(ui: &mut Ui, job: Job, result: &Result<ResultView, String
             }
             Err(error) => {
                 icon_heading(ui, Icon::Warning, RED_HI, job.incomplete());
-                ui.label(
-                    error
-                        .lines()
-                        .next()
-                        .unwrap_or(error)
-                        .split('；')
-                        .next()
-                        .unwrap_or(error),
-                );
-                ui.collapsing("诊断详情", |ui| {
+                // 保留同一行内的保存结果和故障码，折叠区只显示后续诊断。
+                if let Some((summary, details)) = error.split_once(['；', '\n']) {
+                    ui.label(summary.trim_end());
+                    ui.collapsing("诊断详情", |ui| ui.label(details.trim()));
+                } else {
                     ui.label(error);
-                });
+                }
             }
         }
     });

@@ -611,6 +611,36 @@ static void TestNvCompatibility(void)
   CHECK(nv.vel_kp_raw == 16U && nv.pos_kp_raw == 1400U);
 }
 
+/** JM2 的位置命令、闭环反馈和 CAN 反馈均用最终输出轴弧度。 */
+static void TestJm2PositionScale(void)
+{
+  const int32_t targets[] = {7500, -7500, 60000};
+  memset(s_flash, 0xff, sizeof(s_flash));
+  PowerOn(0.0, 0.0, 0.0);
+  StoredAlignment(0);
+  Boot();
+  Servo_SetCtrlMode(YP_MODE_POSITION);
+  for (unsigned i = 0U; i < sizeof(targets) / sizeof(targets[0]); ++i)
+  {
+    ServoTelemetry_t tel;
+    const double output = (double)targets[i] * 0.0001;
+    /* 从两级传动独立算出电机转角。6 rad 需要连续跟踪超过 31 圈。 */
+    MoveTo(output * (30.0 / 7.0) * 8.0, 0.005);
+    Begin();
+    s_rx[0] = (CanFrame_t){.id = YP_CAN_POS + 1U, .data = {0U, 0U, 0U, 0U, 10U}};
+    for (unsigned j = 0U; j < 4U; ++j)
+      s_rx[0].data[j] = (uint8_t)((uint32_t)targets[i] >> (8U * j));
+    s_rx_count = 1U;
+    Comm_Process();
+    Servo_GetTelemetry(&tel);
+    NEAR(tel.p_set, output, 1e-5);
+    NEAR(tel.p_act, output, 1e-5);
+    CHECK(s_tx_count == 1U && s_tx[0].id == YP_CAN_FB + 1U);
+    CHECK(memcmp(s_tx[0].data, s_rx[0].data, 4U) == 0);
+    Mgmt(YP_CMD_DISABLE);
+  }
+}
+
 int main(void)
 {
   TestMt6701Frame();
@@ -619,6 +649,7 @@ int main(void)
   for (int sign = 1; sign >= -1; sign -= 2)
   {
     s_sensor_sign = (double)sign;
+    if (BOARD_ID == YP_BOARD_YH_JM2) { TestJm2PositionScale(); }
     TestCalibrationAndSeed();
     TestRuntimeNoMonitor();
     TestSeedFailure();
