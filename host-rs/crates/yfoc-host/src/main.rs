@@ -1,4 +1,4 @@
-//! YHorizon-JM 上位机。无命令行动作时打开图形界面。
+//! YFOCV3 上位机。无命令行动作时打开图形界面。
 
 mod cli;
 mod commission;

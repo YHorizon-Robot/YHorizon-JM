@@ -9,3 +9,4 @@ license = "GPL-3.0-only"
 ihex = "3"
 object = "0.36"
 probe-rs = "0.32"
+yfoc-protocol = { path = "../../../sdk/src/yfoc-protocol" }

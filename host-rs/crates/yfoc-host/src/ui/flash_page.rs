@@ -18,11 +18,17 @@ pub struct FlashPane {
     board: usize,
     probe: Option<ProbeId>,
     path: String,
+    /** @brief 板卡是按固件路径自动选中的。 */
+    board_guessed: bool,
+    /** @brief 上次检查的固件路径及其结果：文件字节数或不可用的原因。 */
+    image: Option<(String, Result<u64, String>)>,
     verify: bool,
     reset_run: bool,
     overwrite_nv: bool,
     armed: bool,
     pending: bool,
+    /** @brief 烧录中用户已要求关窗；烧录结束后由 guard_close 关闭。 */
+    close_pending: bool,
     seen_scan: u64,
     seen_finished: u64,
 }
@@ -34,11 +40,14 @@ impl FlashPane {
             board: 0,
             probe: None,
             path: String::new(),
+            board_guessed: false,
+            image: None,
             verify: true,
             reset_run: true,
             overwrite_nv: false,
             armed: false,
             pending: false,
+            close_pending: false,
             seen_scan: 0,
             seen_finished: 0,
         }
@@ -51,6 +60,81 @@ impl FlashPane {
 
     pub(super) fn programming(&self) -> bool {
         self.pending
+    }
+
+    /** @brief 选中固件；路径里带板卡名时顺带切换板卡。 */
+    fn set_path(&mut self, path: String) {
+        if let Some(board) = guess_board(&path) {
+            self.board = board;
+            self.board_guessed = true;
+        }
+        self.path = path;
+    }
+
+    /** @brief 固件文件检查结果，按路径缓存，避免每帧读盘。 */
+    fn image_status(&mut self) -> Result<u64, String> {
+        let path = self.path.trim();
+        if self.image.as_ref().is_none_or(|(seen, _)| seen != path) {
+            self.image = Some((path.to_owned(), check_image(path)));
+        }
+        self.image.as_ref().map_or(Ok(0), |(_, status)| status.clone())
+    }
+}
+
+/** @brief 按路径里的板卡名猜板卡，返回 [`Board::ALL`] 下标。 */
+fn guess_board(path: &str) -> Option<usize> {
+    let name = path.to_ascii_uppercase().replace('-', "_");
+    let board = if name.contains("YH_JM2") {
+        Board::YhJm2
+    } else if name.contains("YH_JM") {
+        Board::YhJm
+    } else {
+        return None;
+    };
+    Board::ALL.iter().position(|item| *item == board)
+}
+
+fn check_image(path: &str) -> Result<u64, String> {
+    if path.is_empty() {
+        return Err("请选择固件文件".into());
+    }
+    let extension = std::path::Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase);
+    if !matches!(extension.as_deref(), Some("elf" | "hex" | "bin")) {
+        return Err("仅支持 ELF、HEX、BIN 文件".into());
+    }
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(meta.len()),
+        Ok(_) => Err("所选路径不是文件".into()),
+        Err(_) => Err("找不到该文件".into()),
+    }
+}
+
+fn size_label(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    }
+}
+
+impl FlashPane {
+
+    /**
+     * @brief 烧录进行中拦下关窗，烧录结束后再关。
+     *        中途退出会留下写了一半的镜像；退出时同步等待烧录线程又会冻结界面。
+     */
+    pub(super) fn guard_close(&mut self, ctx: &egui::Context) {
+        let running = self.pending || self.link.snapshot().running;
+        if running && ctx.input(|input| input.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.close_pending = true;
+        }
+        if self.close_pending && !running {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
     }
 }
 
@@ -70,6 +154,15 @@ impl HostApp {
         if self.flash.pending && snap.finished != self.flash.seen_finished {
             self.flash.pending = false;
             self.flash.seen_finished = snap.finished;
+            self.flash.overwrite_nv = false;
+        }
+        if !self.flash.pending && !snap.running {
+            let dropped = ui.ctx().input(|input| {
+                input.raw.dropped_files.iter().find_map(|file| file.path.clone())
+            });
+            if let Some(path) = dropped {
+                self.flash.set_path(path.display().to_string());
+            }
         }
 
         let gap = 12.0;
@@ -104,35 +197,93 @@ impl HostApp {
             }
             theme::section(ui, "烧录固件");
             ui.add_space(4.0);
-            note(ui, "通过 SWD 把 ELF、HEX 或 BIN 写进芯片。探针只要驱动能识别、并且能写 Flash，都会列在这里。", MUTED);
+            if self.flash.close_pending {
+                note(ui, "烧录完成后窗口会自动关闭。", YELLOW);
+                ui.add_space(4.0);
+            }
+            note(ui, "通过 SWD 写入 ELF、HEX 或 BIN。可直接把固件文件拖进窗口。", MUTED);
             ui.add_space(10.0);
 
             if can_connected {
-                note(ui, "CAN 还连着。烧录会复位电机，请先断开。", YELLOW);
-                ui.add_space(6.0);
-                if ui.button("断开 CAN").clicked() {
-                    self.link.disconnect();
-                }
-                ui.add_space(8.0);
+                Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(0xF2, 0xC9, 0x4C, 20))
+                    .stroke(egui::Stroke::new(1.0_f32, YELLOW.gamma_multiply(0.5)))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("CAN 仍处于连接状态，烧录会复位电机。").color(YELLOW));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.add_enabled(!busy, egui::Button::new("断开 CAN")).clicked() {
+                                    self.link.disconnect();
+                                }
+                            });
+                        });
+                    });
+                ui.add_space(10.0);
             }
 
-            super::labeled(ui, "板卡", |ui| {
-                let board = Board::ALL[self.flash.board];
-                egui::ComboBox::from_id_salt("flash-board")
-                    .selected_text(format!("{} · {}", board.label(), board.chip_label()))
-                    .width(ui.available_width())
-                    .show_ui(ui, |ui| {
-                        for (index, board) in Board::ALL.iter().enumerate() {
-                            ui.selectable_value(
-                                &mut self.flash.board,
-                                index,
-                                format!("{} · {}", board.label(), board.chip_label()),
-                            );
-                        }
-                    });
+            step(ui, 1, "固件文件");
+            let hovering = ui.ctx().input(|input| !input.raw.hovered_files.is_empty());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let mut path = self.flash.path.clone();
+                let edit = egui::TextEdit::singleline(&mut path)
+                    .desired_width(ui.available_width() - 64.0)
+                    .hint_text(if hovering { "松开鼠标以载入固件" } else { "拖入或浏览选择 ELF / HEX / BIN" });
+                if ui.add_enabled(!busy, edit).changed() {
+                    self.flash.set_path(path);
+                }
+                if ui.add_enabled(!busy, egui::Button::new("浏览")).clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("固件", &["elf", "hex", "bin"])
+                        .pick_file()
+                    {
+                        self.flash.set_path(path.display().to_string());
+                    }
+                }
             });
-            ui.add_space(8.0);
-            super::labeled(ui, "烧录器", |ui| {
+            let image = self.flash.image_status();
+            if !self.flash.path.trim().is_empty() {
+                match &image {
+                    Ok(bytes) => {
+                        let name = std::path::Path::new(self.flash.path.trim())
+                            .file_name()
+                            .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+                        note(ui, &format!("✔ {name} · {}", size_label(*bytes)), GREEN);
+                    }
+                    Err(err) => note(ui, err, RED_HI),
+                }
+            }
+            ui.add_space(10.0);
+
+            step(ui, 2, "目标板卡");
+            let board = Board::ALL[self.flash.board];
+            let previous = self.flash.board;
+            egui::ComboBox::from_id_salt("flash-board")
+                .selected_text(format!("{} · {}", board.label(), board.chip_label()))
+                .width(ui.available_width())
+                .show_ui(ui, |ui| {
+                    for (index, board) in Board::ALL.iter().enumerate() {
+                        ui.selectable_value(
+                            &mut self.flash.board,
+                            index,
+                            format!("{} · {}", board.label(), board.chip_label()),
+                        );
+                    }
+                });
+            if self.flash.board != previous {
+                self.flash.board_guessed = false;
+            }
+            let board = Board::ALL[self.flash.board];
+            if self.flash.board_guessed {
+                note(ui, "已按固件文件名自动选择，请核对。", MUTED);
+            }
+            ui.add_space(10.0);
+
+            step(ui, 3, "烧录器");
+            {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     let selected = self.flash.probe.as_ref().map(|probe| probe.label.clone()).unwrap_or_else(|| {
@@ -152,45 +303,69 @@ impl HostApp {
                                 ui.label(RichText::new("没有探针").color(MUTED));
                             }
                         });
-                    if ui.add_enabled(!busy, egui::Button::new("⟳")).on_hover_text("重新扫描烧录器").clicked() {
+                    let scan = if snap.scanning { "扫描中" } else { "⟳" };
+                    if ui
+                        .add_enabled(!busy && !snap.scanning, egui::Button::new(scan))
+                        .on_hover_text("重新扫描烧录器")
+                        .clicked()
+                    {
                         self.flash.link.scan();
                     }
                 });
+            }
+            if snap.probes.is_empty() && !snap.scanning {
+                note(ui, "未发现烧录器：确认探针已插好；ST-Link 需预先安装 USB 驱动。", YELLOW);
+            }
+            ui.add_space(12.0);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled(!busy, egui::Checkbox::new(&mut self.flash.verify, "写入后校验"));
+                ui.add_enabled(!busy, egui::Checkbox::new(&mut self.flash.reset_run, "完成后复位运行"));
+                ui.add_enabled(!busy, egui::Checkbox::new(&mut self.flash.overwrite_nv, "允许覆盖参数区"))
+                    .on_hover_text("仅对下一次烧录生效，完成后自动取消。");
             });
-            ui.add_space(8.0);
-            super::labeled(ui, "固件", |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    let edit = egui::TextEdit::singleline(&mut self.flash.path).desired_width(ui.available_width() - 64.0).hint_text("ELF / HEX / BIN");
-                    ui.add_enabled(!busy, edit);
-                    if ui.add_enabled(!busy, egui::Button::new("浏览")).clicked() {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .add_filter("固件", &["elf", "hex", "bin"])
-                            .pick_file()
-                        {
-                            self.flash.path = path.display().to_string();
-                        }
-                    }
-                });
-            });
-            ui.add_space(10.0);
-            ui.add_enabled(!busy, egui::Checkbox::new(&mut self.flash.verify, "写入后校验"));
-            ui.add_enabled(!busy, egui::Checkbox::new(&mut self.flash.reset_run, "烧完复位运行"));
-            ui.add_enabled(!busy, egui::Checkbox::new(&mut self.flash.overwrite_nv, "允许覆盖参数区"));
             if self.flash.overwrite_nv {
-                note(ui, "固件若与参数区重叠，可能覆盖已保存的标定或电机参数。", YELLOW);
+                note(ui, "⚠ 固件若与参数区重叠，会覆盖已保存的标定和电机参数。", YELLOW);
             } else {
-                let board = Board::ALL[self.flash.board];
                 note(
                     ui,
-                    &format!("默认保留 0x{:08X} 起的电机参数和标定页。", board.parameter_addr()),
+                    &format!("保留 0x{:08X} 起的电机参数和标定页。", board.parameter_addr()),
                     MUTED,
                 );
             }
-            ui.add_space(10.0);
-            let ready = !busy && !can_connected && self.flash.probe.is_some() && !self.flash.path.trim().is_empty();
-            let label = if busy { "烧录中" } else { "开始烧录" };
-            if theme::primary(ui, ready, label).clicked() {
+            ui.add_space(12.0);
+
+            let blocker = if busy {
+                None
+            } else if can_connected {
+                Some("请先断开 CAN".to_owned())
+            } else if let Err(err) = &image {
+                Some(err.clone())
+            } else if self.flash.probe.is_none() {
+                Some("未选择烧录器".to_owned())
+            } else {
+                None
+            };
+            let ready = !busy && blocker.is_none();
+            let label = if busy {
+                "烧录中…".to_owned()
+            } else {
+                format!("烧录到 {}", board.label())
+            };
+            let start = ui.add_enabled(
+                ready,
+                egui::Button::new(RichText::new(label).color(Color32::WHITE).font(theme::bold(15.0)))
+                    .fill(theme::RED)
+                    .stroke(egui::Stroke::NONE)
+                    .min_size(Vec2::new(ui.available_width(), 40.0)),
+            );
+            if ready && start.hovered() {
+                ui.painter().rect_filled(start.rect, CornerRadius::same(6), Color32::from_white_alpha(18));
+            }
+            if let Some(reason) = &blocker {
+                note(ui, reason, MUTED);
+            }
+            if start.clicked() {
                 if let Some(probe) = self.flash.probe.clone() {
                     self.flash.pending = true;
                     self.flash.link.start(FlashJob {
@@ -203,10 +378,8 @@ impl HostApp {
                     });
                 }
             }
-            ui.add_space(4.0);
-            note(ui, "开始之后会一直写完。中途拔掉探针可能留下半片固件。", MUTED);
-            if snap.probes.is_empty() && !snap.scanning {
-                note(ui, "没扫到探针时，确认已经插上。ST-Link 需要系统里已经装过的 USB 驱动。", MUTED);
+            if busy {
+                note(ui, "烧录开始后会一直写完，请勿拔下探针或断电。", YELLOW);
             }
             if let Some(banner) = &snap.banner {
                 ui.add_space(6.0);
@@ -214,6 +387,24 @@ impl HostApp {
             }
         });
     }
+}
+
+/** @brief 带序号的步骤标题。 */
+fn step(ui: &mut egui::Ui, index: u8, title: &str) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), egui::Sense::hover());
+        ui.painter().circle_filled(rect.center(), 9.0, theme::RED.gamma_multiply(0.22));
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            index.to_string(),
+            theme::bold(11.5),
+            RED_HI,
+        );
+        ui.label(RichText::new(title).font(theme::bold(13.5)));
+    });
+    ui.add_space(2.0);
 }
 
 fn flash_log(ui: &mut egui::Ui, snap: &FlashSnap) {
@@ -441,6 +632,19 @@ fn apply_progress(shared: &Mutex<Shared>, progress: yfoc_flash::Progress) {
     }
     if let Some(line) = progress.log {
         push_log(&mut state.log, line);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn board_is_guessed_from_firmware_path() {
+        let label = |path| guess_board(path).map(|index| Board::ALL[index].label());
+        assert_eq!(label(r"D:\build\YH-JM-6012\YFOC.elf"), Some("YH_JM"));
+        assert_eq!(label("out/yh_jm2/app.hex"), Some("YH_JM2"));
+        assert_eq!(label("firmware.bin"), None);
     }
 }
 

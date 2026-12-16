@@ -9,6 +9,7 @@ dist/
 *.elf
 *.hex
 *.bin
+!host-rs/crates/yfoc-host/src/commission/fixtures/*.bin
 *.map
 *.lst
 

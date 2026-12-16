@@ -8,21 +8,24 @@ use std::time::Duration;
 
 use yfoc_can::{CanBus, Frame};
 use yfoc_protocol::{
-    current_command_to_nm, current_scale, fault_name, ids, is_realtime, mode_name, node_of,
+    pack_direct_iq, current_scale, fault_name, ids, is_realtime, mode_name, node_of,
     pack_gains, pack_mgmt, pack_motion, pack_position, pack_velocity, result_name, rx_kind,
-    state_name, unpack_ack, unpack_cali, unpack_current_config, unpack_current_state,
+    state_name, unpack_ack, unpack_current_config, unpack_current_state,
     unpack_device_info, unpack_feedback, unpack_gains, unpack_status, warn_name, CurrentConfig,
-    CurrentState, Gains, RxKind, CAN_BROADCAST, CMD_DISABLE, CMD_GET_CURRENT_CONFIG,
+    CurrentState, Gains, RxKind, TorqueScale, CAN_BROADCAST, CMD_DISABLE, CMD_GET_CURRENT_CONFIG,
     CMD_GET_CURRENT_STATE, CMD_GET_DEVICE_INFO, CMD_GET_FEEDBACK, CMD_GET_GAINS, CMD_GET_STATUS,
-    CMD_SAVE_USER_PARAMS, CMD_SET_GAINS, CMD_SET_INNER_LOOP, CMD_SET_MODE, CMD_SET_NODE_ID,
-    CMD_START_CALI, HOST_CURRENT_CAP_A, INNER_LOOP_CURRENT, MODE_MOTION, MODE_POSITION,
-    MODE_VELOCITY, WARN_ABS_UNKNOWN, WARN_TEMP,
+    CMD_SAVE_USER_PARAMS, CMD_SET_INNER_LOOP, CMD_SET_MODE, CMD_SET_NODE_ID,
+    CMD_SET_CMD_TIMEOUT, INNER_LOOP_CURRENT, MODE_MOTION,
+    MODE_POSITION, MODE_VELOCITY, STATE_FAULT, lease_ms_for_rate,
+    pack_cmd_timeout,
 };
 
 use crate::scope::{Channel, PlotSeries, Scope, ScopeView};
 
 pub const HOST_TITLE: &str = concat!("YHorizon-JM Motor Host ", env!("CARGO_PKG_VERSION"));
 const PACE_US: u64 = 2_000;
+/** @brief 连续收发失败达到此次数即判定适配器掉线。 */
+const LINK_LOST_ERRORS: u32 = 50;
 const SETUP_TIMEOUT_US: u64 = 1_000_000;
 const CONFIG_TIMEOUT_US: u64 = 1_000_000;
 const SCAN_GRACE_US: u64 = 300_000;
@@ -51,7 +54,7 @@ pub enum Command {
      *
      * 同类循环正在运行时只改写目标，不重启循环。
      */
-    Drive { target: Target, cyclic: bool },
+    Drive(Target),
     /** @brief 对指定节点执行命令，不改变当前选中。 */
     On(u8, Box<Command>),
     /** @brief 遥测轮询频率，0 表示关闭。 */
@@ -178,16 +181,22 @@ impl Target {
         }
     }
 
-    /** @brief 非电流目标的帧 ID 与数据；电流需要设备配置换算，返回 `None`。 */
-    fn frame(&self, id: u8) -> Option<(u32, [u8; 8], String)> {
-        match *self {
-            Target::Motion { pos, vel, ff, .. } => Some((ids(id).motion, pack_motion(pos, vel, ff), format!("Motion pos={pos} vel={vel} ff={ff}"))),
-            Target::Velocity { vel, .. } => Some((ids(id).vel, pack_velocity(vel), format!("Velocity vel={vel}"))),
-            Target::Position { pos, max_vel, .. } => {
-                Some((ids(id).pos, pack_position(pos, max_vel), format!("Position pos={pos} max_vel={max_vel}")))
+    /**
+     * @brief 目标的帧 ID 与数据。
+     *
+     * Motion 前馈按设备力矩指数编码，直接电流按设备电流配置换算；配置未读齐时返回错误。
+     */
+    fn frame(&self, id: u8, config: &CurrentConfig) -> Result<(u32, [u8; 8], String), String> {
+        Ok(match *self {
+            Target::Motion { pos, vel, ff, .. } => {
+                (ids(id).motion, pack_motion(pos, vel, ff, config.torque_scale()?), format!("Motion pos={pos} vel={vel} ff={ff}"))
             }
-            Target::Current { .. } => None,
-        }
+            Target::Velocity { vel, .. } => (ids(id).vel, pack_velocity(vel), format!("Velocity vel={vel}")),
+            Target::Position { pos, max_vel, .. } => {
+                (ids(id).pos, pack_position(pos, max_vel), format!("Position pos={pos} max_vel={max_vel}"))
+            }
+            Target::Current { amps, .. } => (ids(id).iq_cmd, pack_direct_iq(amps, Some(config))?, format!("Iq {amps} A")),
+        })
     }
 }
 
@@ -208,8 +217,7 @@ struct SetupStep {
 
 enum SetupDone {
     None,
-    Current { amps: f64, ff: f64, cyclic: bool, rate: f64 },
-    Drive { target: Target, cyclic: bool },
+    Drive(Target),
     Inner,
 }
 
@@ -224,10 +232,10 @@ struct Device {
     board_name: String,
     fw: String,
     supports_current: bool,
-    control_ext: bool,
     supports_commission: bool,
-    position_warn: bool,
     temp_sensor: bool,
+    /** @brief 已下发的租约，ms。重新查询设备信息后视为未知。 */
+    lease_ms: Option<u16>,
     /** @brief 板温，°C。没探测到 NTC 时为空。 */
     temp: Option<f64>,
     /** @brief 尚未被下一帧确认的母线电压。单次串通道的读数先放这里。 */
@@ -281,10 +289,9 @@ impl Device {
             board_name: String::new(),
             fw: String::new(),
             supports_current: false,
-            control_ext: false,
             supports_commission: false,
-            position_warn: false,
             temp_sensor: false,
+            lease_ms: None,
             temp: None,
             vbus_hold: None,
             temp_hold: None,
@@ -305,7 +312,7 @@ impl Device {
             current: None,
             last_rx_us: now_us,
             config: CurrentConfig::default(),
-            config_label: "等待支持电流协议的设备".into(),
+            config_label: "等待读取设备配置".into(),
             config_pending: HashMap::new(),
             config_deadline_us: 0,
             config_retries: 0,
@@ -366,8 +373,6 @@ pub struct DeviceSnap {
     pub fw: String,
     /// 能力 bit3。
     pub supports_current: bool,
-    /** @brief 能力 bit4：DISABLE、广播停止、GET_FEEDBACK、故障主动上报。 */
-    pub control_ext: bool,
     /// 设备能力 bit7，上位机校准与辨识。
     pub supports_commission: bool,
     /// 内环文字。
@@ -382,7 +387,7 @@ pub struct DeviceSnap {
     pub fault: u16,
     /// 故障名。
     pub fault_name: String,
-    /** @brief 位置警告位（`WARN_*`）。设备没有能力 bit5 时恒为 0。 */
+    /** @brief 位置警告位（`WARN_*`）。 */
     pub warn: u8,
     /** @brief 外环模式原始值，未读到状态时为空。 */
     pub mode: Option<u8>,
@@ -519,6 +524,8 @@ pub struct BusSession {
     status_hz: f64,
     current_hz: f64,
     feedback_hz: f64,
+    /** @brief 连续收发失败次数；成功发出或收到一帧即清零。 */
+    transport_errors: u32,
 }
 
 impl Default for BusSession {
@@ -550,6 +557,7 @@ impl BusSession {
             status_hz: DEFAULT_STATUS_HZ,
             current_hz: 0.0,
             feedback_hz: DEFAULT_FEEDBACK_HZ,
+            transport_errors: 0,
         }
     }
 
@@ -583,6 +591,15 @@ impl BusSession {
     /// 适配器是否已经打开。
     pub fn is_connected(&self) -> bool {
         self.connected
+    }
+
+    /**
+     * @brief 适配器视为已掉线：连续 LINK_LOST_ERRORS 次收发失败，期间没有任何成功。
+     *
+     * 工作线程据此关闭适配器并转为断开，用户重新连接即可恢复。
+     */
+    pub fn link_lost(&self) -> bool {
+        self.connected && self.transport_errors >= LINK_LOST_ERRORS
     }
 
     /// 连接失败等不来自设备的错误。
@@ -620,7 +637,7 @@ impl BusSession {
                 self.log("开始扫描节点 1~63");
                 Ok(())
             }
-            Command::Drive { target, cyclic } => self.drive(target, cyclic, now_us, bus),
+            Command::Drive(target) => self.drive(target, now_us, bus),
             Command::On(id, inner) => {
                 if !(1..=63).contains(&id) {
                     return Err("节点号必须是 1~63".into());
@@ -654,13 +671,9 @@ impl BusSession {
             Command::Stop => {
                 let id = self.selected.ok_or("没有选中的设备")?;
                 self.stop_device(id, bus, now_us)?;
-                if self.devices.get(&id).is_some_and(|dev| dev.control_ext) {
-                    let seq = self.next_seq();
-                    self.enqueue(id, Frame { id: ids(id).mgmt, data: pack_mgmt(CMD_DISABLE, seq, 0) });
-                    self.log(format!("ID{id} 已停止并 DISABLE 关桥"));
-                } else {
-                    self.log(format!("ID{id} 已停止发送；旧固件会保持最后目标"));
-                }
+                let seq = self.next_seq();
+                self.enqueue(id, Frame { id: ids(id).mgmt, data: pack_mgmt(CMD_DISABLE, seq, 0) });
+                self.log(format!("ID{id} 已停止并 DISABLE 关桥"));
                 Ok(())
             }
             Command::StopAll => {
@@ -670,11 +683,12 @@ impl BusSession {
             }
             Command::Gains { mode, kp, ki, kd } => {
                 let id = self.need_ready()?;
+                let scale = self.torque_scale(id)?;
                 if self.devices.get(&id).is_some_and(|dev| dev.direct_current) {
                     self.stop_device(id, bus, now_us)?;
                 }
                 let seq = self.next_seq();
-                self.enqueue(id, Frame { id: ids(id).gains, data: pack_gains(mode, seq, kp, ki, kd) });
+                self.enqueue(id, Frame { id: ids(id).gains, data: pack_gains(mode, seq, kp, ki, kd, scale) });
                 self.log(format!("TX SET_GAINS ID{id} mode={} seq={seq} kp={kp} ki={ki} kd={kd}", mode_name(mode)));
                 Ok(())
             }
@@ -695,7 +709,7 @@ impl BusSession {
             Command::Mgmt { cmd } => {
                 let id = self.need_ready()?;
                 let query = matches!(cmd, CMD_GET_STATUS | CMD_GET_CURRENT_STATE | CMD_GET_FEEDBACK);
-                if cmd == CMD_START_CALI || cmd == CMD_DISABLE {
+                if cmd == CMD_DISABLE {
                     self.stop_device(id, bus, now_us)?;
                 } else if !query && self.devices.get(&id).is_some_and(|dev| dev.direct_current) {
                     self.stop_device(id, bus, now_us)?;
@@ -732,16 +746,13 @@ impl BusSession {
             }
             Command::InnerLoop { mode } => self.begin_inner(mode, now_us, bus),
             Command::Retarget(target) => {
-                if let Err(err) = self.retarget(target) {
+                if let Err(err) = self.retarget(target, now_us, bus) {
                     self.log(format!("循环目标未更新：{err}"));
                 }
                 Ok(())
             }
             Command::RefreshCurrent => {
                 let id = self.need_ready()?;
-                if !self.devices.get(&id).is_some_and(|dev| dev.supports_current) {
-                    return Err("当前设备没有电流协议".into());
-                }
                 self.start_config(id, now_us, false);
                 Ok(())
             }
@@ -875,7 +886,6 @@ impl BusSession {
             board_name: dev.board_name.clone(),
             fw: dev.fw.clone(),
             supports_current: dev.supports_current,
-            control_ext: dev.control_ext,
             supports_commission: dev.supports_commission,
             inner_text: dev.inner_text.clone(),
             inner: dev.inner,
@@ -916,7 +926,7 @@ impl BusSession {
         let cyclic: f64 = self.devices.values().filter_map(|dev| dev.cyclic.as_ref()).map(|cyclic| cyclic.hz).sum();
         let online = self.devices.values().filter(|dev| dev.online).count() as f64;
         let current = self.devices.values().filter(|dev| dev.online && dev.supports_current).count() as f64;
-        let idle = self.devices.values().filter(|dev| dev.online && dev.control_ext && dev.cyclic.is_none()).count() as f64;
+        let idle = self.devices.values().filter(|dev| dev.online && dev.cyclic.is_none()).count() as f64;
         (cyclic + online * self.status_hz + current * self.current_hz + idle * self.feedback_hz) * 2.0
     }
 
@@ -939,32 +949,29 @@ impl BusSession {
         Ok(())
     }
 
-    fn begin_current(&mut self, amps: f64, cyclic: bool, rate: f64, now_us: u64, bus: &mut dyn CanBus) -> Result<(), String> {
+    /**
+     * @brief 启动直接电流循环。总是先停本节点，再确认 Motion 外环，ACK 后按 `send_target` 起循环。
+     */
+    fn begin_current(&mut self, target: Target, now_us: u64, bus: &mut dyn CanBus) -> Result<(), String> {
         let id = self.need_ready()?;
-        let ready = self.devices.get(&id).is_some_and(|dev| {
-            dev.supports_current && dev.inner == Some(INNER_LOOP_CURRENT) && dev.config_pending.is_empty() && dev.config.has_scale()
-        });
-        if !ready {
+        let dev = self.devices.get(&id).ok_or("没有选中的设备")?;
+        if !(dev.supports_current && dev.inner == Some(INNER_LOOP_CURRENT) && dev.config_pending.is_empty() && dev.config.has_scale()) {
             return Err("请先确认电流内环并读取当前设备配置".into());
         }
-        let config = self.devices.get(&id).map(|dev| dev.config.clone());
-        let ff = current_command_to_nm(amps, config.as_ref())?;
-        if cyclic {
-            check_rate(rate)?;
-        }
+        target.frame(id, &dev.config)?;
+        let lease = self.lease_needed(id, target.rate())?;
         self.stop_device(id, bus, now_us)?;
+        if let Some(ms) = lease {
+            let step = self.lease_step(id, ms);
+            self.devices.get_mut(&id).expect("device").setup.push_back(step);
+        }
         let mode_seq = self.next_seq();
-        let gains_seq = self.next_seq();
         let dev = self.devices.get_mut(&id).expect("device");
         dev.setup.push_back(SetupStep {
             cmd: CMD_SET_MODE,
             frame: Frame { id: ids(id).mgmt, data: pack_mgmt(CMD_SET_MODE, mode_seq, MODE_MOTION) },
         });
-        dev.setup.push_back(SetupStep {
-            cmd: CMD_SET_GAINS,
-            frame: Frame { id: ids(id).gains, data: pack_gains(MODE_MOTION, gains_seq, 0.0, 0.0, 0.0) },
-        });
-        dev.setup_done = SetupDone::Current { amps, ff, cyclic, rate };
+        dev.setup_done = SetupDone::Drive(target);
         self.pump_setup(id, now_us);
         Ok(())
     }
@@ -986,6 +993,11 @@ impl BusSession {
         Ok(())
     }
 
+    /** @brief 设备的运控力矩倍率；电流配置页 2 未读到时返回错误。 */
+    fn torque_scale(&self, id: u8) -> Result<TorqueScale, String> {
+        self.devices.get(&id).ok_or("没有选中的设备")?.config.torque_scale()
+    }
+
     fn need_ready(&self) -> Result<u8, String> {
         let id = self.selected.ok_or("没有选中的设备")?;
         let dev = self.devices.get(&id).ok_or("没有选中的设备")?;
@@ -998,58 +1010,89 @@ impl BusSession {
     /**
      * @brief 给选中节点下发目标。
      *
-     * 同类循环运行中只改写目标；外环模式已知且相符时直接发送；
-     * 否则先停本节点，发 SET_CONTROL_MODE 并等 ACK，成功后再发目标。
+     * 实时目标带租约，只能循环发送。同类循环运行中只改写目标；外环模式已知且相符、
+     * 租约也无需改动时直接起循环；否则先停本节点，依次下发租约与 SET_CONTROL_MODE 并等 ACK。
      */
-    fn drive(&mut self, target: Target, cyclic: bool, now_us: u64, bus: &mut dyn CanBus) -> Result<(), String> {
-        if cyclic {
-            check_rate(target.rate())?;
-        }
-        if let Target::Current { amps, rate } = target {
+    fn drive(&mut self, target: Target, now_us: u64, bus: &mut dyn CanBus) -> Result<(), String> {
+        check_rate(target.rate())?;
+        if let Target::Current { .. } = target {
             let running = self.selected.and_then(|id| self.devices.get(&id)).and_then(|dev| dev.cyclic.as_ref()).map(|c| c.kind);
-            if cyclic && running == Some(CyclicKind::Current) {
-                return self.retarget(target);
+            if running == Some(CyclicKind::Current) {
+                return self.retarget(target, now_us, bus);
             }
-            return self.begin_current(amps, cyclic, rate, now_us, bus);
+            return self.begin_current(target, now_us, bus);
         }
         let id = self.need_ready()?;
         let dev = self.devices.get(&id).ok_or("没有选中的设备")?;
         let running = dev.cyclic.as_ref().map(|c| c.kind);
-        if cyclic && running == Some(target.kind()) {
-            return self.retarget(target);
+        if running == Some(target.kind()) {
+            return self.retarget(target, now_us, bus);
         }
+        target.frame(id, &dev.config)?;
         let mode_ok = dev.mode == Some(target.mode());
+        let lease = self.lease_needed(id, target.rate())?;
         if dev.direct_current || running.is_some() || !mode_ok {
             self.stop_device(id, bus, now_us)?;
         }
-        if mode_ok {
-            self.send_target(id, target, cyclic, now_us);
+        if mode_ok && lease.is_none() {
+            self.send_target(id, target, now_us);
             return Ok(());
         }
-        let want = target.mode();
-        let seq = self.next_seq();
-        let dev = self.devices.get_mut(&id).expect("device");
-        dev.setup.push_back(SetupStep {
-            cmd: CMD_SET_MODE,
-            frame: Frame { id: ids(id).mgmt, data: pack_mgmt(CMD_SET_MODE, seq, want) },
-        });
-        dev.setup_done = SetupDone::Drive { target, cyclic };
-        self.log(format!("ID{id} 自动切换外环到 {}", mode_name(want)));
+        if let Some(ms) = lease {
+            let step = self.lease_step(id, ms);
+            self.devices.get_mut(&id).expect("device").setup.push_back(step);
+        }
+        if !mode_ok {
+            let want = target.mode();
+            let seq = self.next_seq();
+            self.devices.get_mut(&id).expect("device").setup.push_back(SetupStep {
+                cmd: CMD_SET_MODE,
+                frame: Frame { id: ids(id).mgmt, data: pack_mgmt(CMD_SET_MODE, seq, want) },
+            });
+            self.log(format!("ID{id} 自动切换外环到 {}", mode_name(want)));
+        }
+        self.devices.get_mut(&id).expect("device").setup_done = SetupDone::Drive(target);
         self.pump_setup(id, now_us);
         Ok(())
     }
 
-    /** @brief 外环已就绪，发送一帧或启动循环。 */
-    fn send_target(&mut self, id: u8, target: Target, cyclic: bool, now_us: u64) {
-        let Some((can_id, payload, text)) = target.frame(id) else { return };
-        if cyclic {
-            let rate = target.rate();
-            self.start_cyclic(id, target.kind(), now_us, can_id, payload, rate);
-            self.log(format!("循环 ID{id} {text} {rate:.1} Hz"));
-        } else {
-            self.enqueue(id, Frame { id: can_id, data: payload });
-            self.log(format!("TX ID{id} {text}"));
+    /**
+     * @brief 循环发送前核对租约。与该频率所需值不同时返回新值，ms。
+     *
+     * 频率过低时返回错误，此时尚未改动任何发送状态。
+     */
+    fn lease_needed(&self, id: u8, rate: f64) -> Result<Option<u16>, String> {
+        let Some(dev) = self.devices.get(&id) else { return Ok(None) };
+        let ms = lease_ms_for_rate(rate)?;
+        Ok((dev.lease_ms != Some(ms)).then_some(ms))
+    }
+
+    /** @brief 生成一步 SET_CMD_TIMEOUT，并记为已下发。 */
+    fn lease_step(&mut self, id: u8, ms: u16) -> SetupStep {
+        let seq = self.next_seq();
+        if let Some(dev) = self.devices.get_mut(&id) {
+            dev.lease_ms = Some(ms);
         }
+        self.log(format!("ID{id} 实时指令租约 {ms} ms"));
+        SetupStep { cmd: CMD_SET_CMD_TIMEOUT, frame: Frame { id: ids(id).mgmt, data: pack_cmd_timeout(seq, ms) } }
+    }
+
+    /** @brief 外环与租约已就绪，启动循环。 */
+    fn send_target(&mut self, id: u8, target: Target, now_us: u64) {
+        let Some(dev) = self.devices.get(&id) else { return };
+        let (can_id, payload, text) = match target.frame(id, &dev.config) {
+            Ok(frame) => frame,
+            Err(err) => {
+                self.log(format!("ID{id} 目标未发送：{err}"));
+                return;
+            }
+        };
+        let rate = target.rate();
+        self.start_cyclic(id, target.kind(), now_us, can_id, payload, rate);
+        if let Some(dev) = self.devices.get_mut(&id) {
+            dev.direct_current = target.kind() == CyclicKind::Current;
+        }
+        self.log(format!("循环 ID{id} {text} {rate:.1} Hz"));
     }
 
     fn start_cyclic(&mut self, id: u8, kind: CyclicKind, now_us: u64, can_id: u32, payload: [u8; 8], rate: f64) {
@@ -1062,9 +1105,10 @@ impl BusSession {
     /**
      * @brief 原地替换循环帧内容和周期，不重排下一次发送时刻，也不重走 ACK 握手。
      *
-     * 电流目标仍按设备配置换算并限幅；换算失败时保留旧目标。
+     * 直接 Iq 按设备能力和电流上限校验，校验失败时保留旧目标。
+     * 频率变化需要新租约时，SET_CMD_TIMEOUT 立即发出，先于下一帧循环目标到达。
      */
-    fn retarget(&mut self, target: Target) -> Result<(), String> {
+    fn retarget(&mut self, target: Target, now_us: u64, bus: &mut dyn CanBus) -> Result<(), String> {
         let Some(id) = self.selected else { return Ok(()) };
         let Some(dev) = self.devices.get(&id) else { return Ok(()) };
         let Some(kind) = dev.cyclic.as_ref().map(|cyclic| cyclic.kind) else { return Ok(()) };
@@ -1073,16 +1117,12 @@ impl BusSession {
         }
         let rate = target.rate();
         check_rate(rate)?;
-        let (payload, text) = match target {
-            Target::Current { amps, .. } => {
-                let nm = current_command_to_nm(amps, Some(&dev.config))?;
-                (pack_motion(0.0, 0.0, nm), format!("电流 {amps} A / {} Nm", fmt_g(nm)))
-            }
-            other => match other.frame(id) {
-                Some((_, payload, text)) => (payload, text),
-                None => return Ok(()),
-            },
-        };
+        if let Some(ms) = self.lease_needed(id, rate)? {
+            let step = self.lease_step(id, ms);
+            self.send_frame(bus, step.frame, now_us)?;
+        }
+        let Some(dev) = self.devices.get(&id) else { return Ok(()) };
+        let (_, payload, text) = target.frame(id, &dev.config)?;
         let dev = self.devices.get_mut(&id).expect("device");
         if kind == CyclicKind::Current {
             dev.direct_current = true;
@@ -1101,7 +1141,7 @@ impl BusSession {
     /**
      * @brief 停止全部节点，并立即广播 DISABLE。
      *
-     * 广播不排队、不等 ACK；旧固件的硬件过滤器收不到这帧，只能停在不再发送。
+     * 广播不排队、不等 ACK。
      */
     fn stop_all(&mut self, bus: &mut dyn CanBus, now_us: u64) -> Result<(), String> {
         let nodes: Vec<u8> = self.devices.keys().copied().collect();
@@ -1115,6 +1155,9 @@ impl BusSession {
         let Some(dev) = self.devices.get_mut(&id) else {
             return Ok(());
         };
+        if dev.setup_wait.is_some() || !dev.setup.is_empty() {
+            dev.lease_ms = None;
+        }
         dev.setup.clear();
         dev.setup_wait = None;
         dev.setup_done = SetupDone::None;
@@ -1124,7 +1167,7 @@ impl BusSession {
         dev.direct_current = false;
         self.paced.retain(|frame| !(node_of(frame.id) == Some(id) && is_realtime(frame.id)));
         if direct {
-            let frame = Frame { id: ids(id).motion, data: pack_motion(0.0, 0.0, 0.0) };
+            let frame = Frame { id: ids(id).iq_cmd, data: [0; 8] };
             self.send_frame(bus, frame, now_us)?;
             self.log("TX 0 A（直接电流停止）");
         }
@@ -1151,7 +1194,11 @@ impl BusSession {
     }
 
     fn send_frame(&mut self, bus: &mut dyn CanBus, frame: Frame, now_us: u64) -> Result<(), String> {
-        bus.send(&frame).map_err(|err| err.message)?;
+        if let Err(err) = bus.send(&frame) {
+            self.transport_errors = self.transport_errors.saturating_add(1);
+            return Err(err.message);
+        }
+        self.transport_errors = 0;
         self.note_frame(now_us);
         Ok(())
     }
@@ -1202,11 +1249,13 @@ impl BusSession {
         loop {
             match bus.recv_timeout(Duration::ZERO) {
                 Ok(Some(frame)) => {
+                    self.transport_errors = 0;
                     self.note_frame(now_us);
                     self.handle_rx(frame, now_us);
                 }
                 Ok(None) => break,
                 Err(err) => {
+                    self.transport_errors = self.transport_errors.saturating_add(1);
                     self.log(format!("ERROR {err}"));
                     break;
                 }
@@ -1227,13 +1276,6 @@ impl BusSession {
             RxKind::Gains => self.on_gains(node, frame.data),
             RxKind::Current => self.on_current(node, frame.data, now_us),
             RxKind::CurrentConfig => self.on_config(node, frame.data, now_us),
-            RxKind::Calibration => {
-                let report = unpack_cali(&frame.data);
-                self.log(format!(
-                    "CALI ID{node} seq={} {} {}% stage={} err={}",
-                    report.seq, report.state_name, report.progress, report.stage_name, report.error_name
-                ));
-            }
         }
     }
 
@@ -1271,19 +1313,11 @@ impl BusSession {
             ack.state_name,
             extra_fault = ack.fault_name
         ));
-        if ack.cmd == CMD_GET_DEVICE_INFO && ack.result != 0 {
-            if let Some(dev) = self.devices.get_mut(&node) {
-                dev.supports_current = false;
-                dev.inner = None;
-                dev.inner_text = "未知".into();
-                dev.config_label = "旧固件：仅显示 pu，内环未知".into();
-            }
-        }
         let config_failed = ack.cmd == CMD_GET_CURRENT_CONFIG
             && ack.result != 0
             && self.devices.get(&node).is_some_and(|dev| dev.config_pending.values().any(|seq| *seq == ack.seq));
         if config_failed {
-            self.fail_config(node, format!("读取电流配置失败：{}", result_name(ack.result)));
+            self.fail_config(node, format!("读取设备配置失败：{}", result_name(ack.result)));
         }
         let manual_mode = ack.cmd == CMD_SET_MODE
             && ack.result == 0
@@ -1312,44 +1346,27 @@ impl BusSession {
             dev.online = true;
             dev.caps_text = caps.clone();
             dev.supports_current = info.current_loop;
-            dev.control_ext = info.control_ext;
-            dev.supports_commission = info.caps & 0x80 != 0;
-            dev.position_warn = info.position_warn;
+            dev.lease_ms = None;
+            dev.supports_commission = info.commission;
             dev.temp_sensor = info.temp_sensor;
             if !info.temp_sensor {
                 dev.temp = None;
             }
-            if !info.position_warn {
-                dev.warn &= !WARN_ABS_UNKNOWN;
-            }
             dev.board_name = info.board_name.clone();
             dev.fw = format!("{}.{}", info.fw_major, info.fw_minor);
-            if !info.current_loop {
-                dev.inner = None;
-                dev.inner_text = "未知".into();
-                dev.config_label = "旧固件：仅显示 pu，内环未知".into();
-            }
         }
         self.scope.ensure_shown(node);
         if self.selected.is_none() {
             self.selected = Some(node);
         }
         self.log(format!("INFO ID{node} {} fw={}.{} {caps}", info.board_name, info.fw_major, info.fw_minor));
-        if info.current_loop {
-            if self.scan.is_some() {
-                if let Some(scan) = self.scan.as_mut() {
-                    if !scan.config.contains(&node) && scan.config_active != Some(node) {
-                        scan.config.push_back(node);
-                    }
-                }
-            } else {
-                self.start_config(node, now_us, false);
-            }
-        }
+        let paced = self.scan.is_some();
+        self.start_config(node, now_us, paced);
     }
 
     fn on_feedback(&mut self, node: u8, data: [u8; 8], now_us: u64) {
-        let fb = unpack_feedback(&data);
+        let Ok(scale) = self.torque_scale(node) else { return };
+        let fb = unpack_feedback(&data, scale);
         self.touch(node, now_us);
         if let Some(dev) = self.devices.get_mut(&node) {
             dev.online = true;
@@ -1369,33 +1386,19 @@ impl BusSession {
         self.scope.push(node, Channel::Volt, now_us, fb.torque);
     }
 
-    /**
-     * @brief 按能力筛选状态帧警告位。
-     *
-     * 温度警告（bit0）始终保留。多圈未建立（bit4）需能力 bit5；其余原协议未实现位丢掉。
-     */
-    fn warn_bits(&self, node: u8, raw: u8) -> u8 {
-        let mut warn = raw & WARN_TEMP;
-        if self.devices.get(&node).is_some_and(|dev| dev.position_warn) {
-            warn |= raw & WARN_ABS_UNKNOWN;
-        }
-        warn
-    }
-
     fn on_status(&mut self, node: u8, data: [u8; 8], now_us: u64) {
-        let supports = self.devices.get(&node).is_some_and(|dev| dev.supports_current);
-        let status = unpack_status(&data, supports);
+        let status = unpack_status(&data);
         self.touch(node, now_us);
-        let fault = status.state == 0x03;
+        let fault = status.state == STATE_FAULT;
         let direct = self.devices.get(&node).is_some_and(|dev| dev.direct_current);
         let cyclic = self.devices.get(&node).is_some_and(|dev| dev.cyclic.is_some());
-        let warn = self.warn_bits(node, status.warn);
+        let warn = status.warn;
         let changed = self.devices.get(&node).is_none_or(|dev| {
             dev.state != Some(status.state)
                 || dev.fault != status.fault
                 || dev.warn != warn
                 || dev.mode != Some(status.mode)
-                || (supports && dev.inner != status.inner_loop)
+                || dev.inner != Some(status.inner_loop)
         });
         if let Some(dev) = self.devices.get_mut(&node) {
             dev.online = true;
@@ -1416,14 +1419,8 @@ impl BusSession {
                 dev.temp_hold = None;
                 None
             };
-            if supports {
-                dev.inner = status.inner_loop;
-                dev.inner_text = match status.inner_loop {
-                    Some(0) => "电压".into(),
-                    Some(1) => "电流".into(),
-                    _ => "未知".into(),
-                };
-            }
+            dev.inner = Some(status.inner_loop);
+            dev.inner_text = if status.inner_loop == INNER_LOOP_CURRENT { "电流" } else { "电压" }.into();
         }
         if changed {
             self.log(format!(
@@ -1448,7 +1445,8 @@ impl BusSession {
     }
 
     fn on_gains(&mut self, node: u8, data: [u8; 8]) {
-        let gains = unpack_gains(&data);
+        let Ok(scale) = self.torque_scale(node) else { return };
+        let gains = unpack_gains(&data, scale);
         let line = format!(
             "GAINS ID{node} {} seq={} kp={} ki={} kd={}",
             gains.mode_name, gains.seq, fmt_g(gains.kp), fmt_g(gains.ki), fmt_g(gains.kd)
@@ -1494,7 +1492,8 @@ impl BusSession {
             return;
         }
         let config = self.devices.get(&node).map(|dev| dev.config.clone()).unwrap_or_default();
-        match describe_config(&config) {
+        let current = self.devices.get(&node).is_some_and(|dev| dev.supports_current);
+        match describe_config(&config, current) {
             Ok(text) => {
                 if let Some(dev) = self.devices.get_mut(&node) {
                     dev.config_label = text;
@@ -1534,7 +1533,7 @@ impl BusSession {
     }
 
     fn start_config(&mut self, node: u8, now_us: u64, paced: bool) {
-        let blocked = self.devices.get(&node).is_some_and(|dev| dev.setup_wait.is_some() || !dev.supports_current);
+        let blocked = self.devices.get(&node).is_some_and(|dev| dev.setup_wait.is_some());
         if blocked {
             return;
         }
@@ -1603,7 +1602,7 @@ impl BusSession {
             }
             let retries = self.devices.get(&id).map(|dev| dev.config_retries).unwrap_or(0);
             if retries >= 1 {
-                self.fail_config(id, "读取电流配置超时".into());
+                self.fail_config(id, "读取设备配置超时".into());
                 continue;
             }
             let pages: Vec<u8> = self.devices.get(&id).map(|dev| dev.config_pending.keys().copied().collect()).unwrap_or_default();
@@ -1618,7 +1617,7 @@ impl BusSession {
                 }
                 self.enqueue(id, Frame { id: ids(id).mgmt, data: pack_mgmt(CMD_GET_CURRENT_CONFIG, seq, page) });
             }
-            self.log(format!("ID{id} 电流配置丢页，重试缺失页"));
+            self.log(format!("ID{id} 设备配置丢页，重试缺失页"));
             self.finish_config_read(id, now_us);
         }
     }
@@ -1633,6 +1632,7 @@ impl BusSession {
                 dev.setup.clear();
                 dev.setup_wait = None;
                 dev.setup_done = SetupDone::None;
+                dev.lease_ms = None;
             }
             self.log(format!("ID{node} {} 失败（{}），已取消后续发送", yfoc_protocol::cmd_name(cmd), result_name(result)));
             return;
@@ -1660,28 +1660,12 @@ impl BusSession {
         };
         match action {
             Some(Err(cmd)) => self.log(format!("TX {} ID{id}（等待 ACK）", yfoc_protocol::cmd_name(cmd))),
-            Some(Ok(SetupDone::Drive { target, cyclic })) => {
+            Some(Ok(SetupDone::Drive(target))) => {
                 if let Some(dev) = self.devices.get_mut(&id) {
                     dev.mode = Some(target.mode());
                     dev.mode_name = mode_name(target.mode());
                 }
-                self.send_target(id, target, cyclic, now_us);
-            }
-            Some(Ok(SetupDone::Current { amps, ff, cyclic, rate })) => {
-                if let Some(dev) = self.devices.get_mut(&id) {
-                    dev.mode = Some(MODE_MOTION);
-                    dev.mode_name = mode_name(MODE_MOTION);
-                }
-                let data = pack_motion(0.0, 0.0, ff);
-                if cyclic {
-                    self.start_cyclic(id, CyclicKind::Current, now_us, ids(id).motion, data, rate);
-                } else {
-                    self.enqueue(id, Frame { id: ids(id).motion, data });
-                }
-                if let Some(dev) = self.devices.get_mut(&id) {
-                    dev.direct_current = amps != 0.0;
-                }
-                self.log(format!("TX 电流指令 {amps} A / {} Nm", fmt_g(ff)));
+                self.send_target(id, target, now_us);
             }
             Some(Ok(SetupDone::Inner)) => {
                 self.input_reset = self.input_reset.wrapping_add(1);
@@ -1864,7 +1848,7 @@ impl BusSession {
             }
             let status = status_us.is_some() && now_us >= dev.status_due_us;
             let current = current_us.is_some() && dev.supports_current && now_us >= dev.current_due_us;
-            let feedback = feedback_us.is_some() && dev.control_ext && dev.cyclic.is_none() && now_us >= dev.feedback_due_us;
+            let feedback = feedback_us.is_some() && dev.cyclic.is_none() && now_us >= dev.feedback_due_us;
             if status || current || feedback {
                 due.push((*id, status, current, feedback));
             }
@@ -1945,7 +1929,14 @@ fn capability_text(encoder2: bool, current: bool, factory: bool) -> String {
     if caps.is_empty() { "无扩展能力".into() } else { caps.join("、") }
 }
 
-fn describe_config(config: &CurrentConfig) -> Result<String, String> {
+/**
+ * @brief 设备配置摘要。没有电流内环的设备只核对力矩指数。
+ */
+fn describe_config(config: &CurrentConfig, current: bool) -> Result<String, String> {
+    let torque = config.torque_scale()?.torque_lsb();
+    if !current {
+        return Ok(format!("电压内环设备；力矩 LSB {} Nm", fmt_g(torque)));
+    }
     let scale = current_scale(Some(config))?;
     let i_limit = config.i_limit.ok_or("缺少电流限幅")?;
     let v_limit = config.v_limit.ok_or("缺少标幺限幅")?;
@@ -1954,8 +1945,8 @@ fn describe_config(config: &CurrentConfig) -> Result<String, String> {
     let ki = config.ki.ok_or("缺少 Ki")?;
     let loop_hz = config.loop_hz.ok_or("缺少环频率")?;
     Ok(format!(
-        "±{} A / ±{} pu = {} A/pu；带宽 {bandwidth} Hz，PI Kp={} V/A，Ki={} V/(A·s)，环频率 {loop_hz} Hz",
-        fmt_g(i_limit), fmt_g(v_limit), fmt_g(scale), fmt_g(kp), fmt_g(ki)
+        "±{} A / ±{} pu = {} A/pu；带宽 {bandwidth} Hz，PI Kp={} V/A，Ki={} V/(A·s)，环频率 {loop_hz} Hz；力矩 LSB {} Nm",
+        fmt_g(i_limit), fmt_g(v_limit), fmt_g(scale), fmt_g(kp), fmt_g(ki), fmt_g(torque)
     ))
 }
 
@@ -1969,14 +1960,8 @@ fn fmt_g(value: f64) -> String {
 pub mod cmds {
     pub use yfoc_protocol::{
         CMD_CLEAR_FAULT, CMD_DISABLE, CMD_GET_CURRENT_STATE, CMD_GET_FEEDBACK, CMD_GET_STATUS, CMD_SET_ZERO,
-        CMD_START_CALI,
         INNER_LOOP_CURRENT, INNER_LOOP_VOLTAGE, MODE_MOTION, MODE_POSITION, MODE_VELOCITY,
     };
-}
-
-#[allow(dead_code)]
-fn _limit() -> f64 {
-    HOST_CURRENT_CAP_A
 }
 
 #[cfg(test)]
@@ -1985,8 +1970,8 @@ mod tests {
     use std::collections::VecDeque;
     use yfoc_can::CanError;
     use yfoc_protocol::{
-        CAP_CONTROL_EXT, CAP_POSITION_WARN, CMD_GET_CURRENT_CONFIG, CMD_GET_DEVICE_INFO,
-        CMD_SET_GAINS, CMD_SET_INNER_LOOP, CMD_SET_MODE, WARN_ABS_UNKNOWN, WARN_TEMP,
+        CMD_GET_CURRENT_CONFIG, CMD_GET_DEVICE_INFO, CMD_SET_INNER_LOOP, CMD_SET_MODE,
+        WARN_ABS_UNKNOWN, WARN_BUS_VOLTAGE, WARN_CURRENT_LIMIT, WARN_TEMP,
     };
 
     struct Mock {
@@ -2035,74 +2020,130 @@ mod tests {
         Frame { id: ids(node).current_config, data }
     }
 
-    fn cur(amps: f64, cyclic: bool) -> Command {
-        Command::Drive { target: Target::Current { amps, rate: 200.0 }, cyclic }
+    fn cur(amps: f64) -> Command {
+        Command::Drive(Target::Current { amps, rate: 200.0 })
     }
 
     fn vel(vel: f64, rate: f64) -> Command {
-        Command::Drive { target: Target::Velocity { vel, rate }, cyclic: true }
+        Command::Drive(Target::Velocity { vel, rate })
     }
 
     fn ack(node: u8, cmd: u8, seq: u8, result: u8) -> Frame {
         Frame { id: ids(node).ack, data: [cmd, seq, result, 2, 0, 0, 0, 0] }
     }
 
-    fn negotiate(session: &mut BusSession, bus: &mut Mock, now: u64) {
-        session.command(Command::Query(1), now, bus).unwrap();
+    /** @brief 应答一台设备的 INFO、状态和三页配置（力矩指数 0、带独立 Iq）。 */
+    fn negotiate_node(session: &mut BusSession, bus: &mut Mock, node: u8, caps: u8, byte7: u8, now: u64) {
+        session.command(Command::Query(node), now, bus).unwrap();
         session.poll(now, bus);
-        let info_seq = bus.sent.iter().find(|f| f.data[0] == CMD_GET_DEVICE_INFO).unwrap().data[1];
-        bus.inbox.push_back(info_frame(1, info_seq, 11));
-        bus.inbox.push_back(status_frame(1, 128));
+        let info_seq = bus.sent.iter().rev().find(|f| f.id == ids(node).mgmt && f.data[0] == CMD_GET_DEVICE_INFO).unwrap().data[1];
+        bus.inbox.push_back(info_frame(node, info_seq, caps));
+        bus.inbox.push_back(status_frame(node, byte7));
         session.poll(now + 1, bus);
-        let pages: Vec<(u8, u8)> = bus.sent.iter().filter(|f| f.data[0] == CMD_GET_CURRENT_CONFIG).map(|f| (f.data[2], f.data[1])).collect();
+        let pages: Vec<(u8, u8)> = session.devices[&node].config_pending.iter().map(|(page, seq)| (*page, *seq)).collect();
+        assert_eq!(pages.len(), 3);
         for (page, seq) in pages {
             let values = match page {
                 0 => (5000, 5000, 500),
                 1 => (7477, 16211, 20000),
-                _ => (230, 800, 0),
+                _ => (230, 800, 1),
             };
-            bus.inbox.push_back(config_frame(1, page, seq, values.0, values.1, values.2));
+            bus.inbox.push_back(config_frame(node, page, seq, values.0, values.1, values.2));
         }
         session.poll(now + 2, bus);
     }
 
+    /** @brief 节点 1：双编码器、电流采样、电流内环，内环已是电流。 */
+    fn negotiate(session: &mut BusSession, bus: &mut Mock, now: u64) {
+        negotiate_node(session, bus, 1, 11, 128, now);
+    }
+
+    /** @brief 依次确认所有节点挂起的设置步骤，返回最后一次轮询时刻。 */
+    fn settle(session: &mut BusSession, bus: &mut Mock, mut now: u64) -> u64 {
+        for _ in 0..8 {
+            session.poll(now, bus);
+            let waits: Vec<(u8, u8, u8)> = session
+                .devices
+                .iter()
+                .filter_map(|(id, dev)| dev.setup_wait.as_ref().map(|wait| (*id, wait.cmd, wait.seq)))
+                .collect();
+            if waits.is_empty() {
+                break;
+            }
+            for (id, cmd, seq) in waits {
+                bus.inbox.push_back(ack(id, cmd, seq, 0));
+            }
+            now += 1;
+        }
+        session.poll(now, bus);
+        now
+    }
+
     #[test]
-    fn current_needs_two_acks_and_bad_ack_cancels() {
+    fn direct_iq_waits_for_lease_and_mode_ack_and_preserves_motion_gains() {
         let (mut session, mut bus) = fresh();
         negotiate(&mut session, &mut bus, 0);
         assert!(session.devices[&1].config.i_limit.is_some());
         bus.sent.clear();
-        session.command(cur(2.0, false), 10, &mut bus).unwrap();
+        session.command(cur(2.0), 10, &mut bus).unwrap();
         session.poll(10, &mut bus);
-        assert_eq!(bus.sent.len(), 1);
-        assert_eq!(bus.sent[0].data[0], CMD_SET_MODE);
-        let seq = bus.sent[0].data[1];
-        bus.inbox.push_back(ack(1, CMD_SET_MODE, seq.wrapping_add(1), 0));
+        let lease = *bus.sent.iter().find(|f| f.data[0] == CMD_SET_CMD_TIMEOUT).unwrap();
+        bus.inbox.push_back(ack(1, CMD_SET_CMD_TIMEOUT, lease.data[1], 0));
         session.poll(11, &mut bus);
-        assert!(bus.sent.iter().all(|f| f.id != ids(1).gains));
-        bus.inbox.push_back(ack(1, CMD_SET_MODE, seq, 0));
+        let seq = bus.sent.iter().find(|f| f.data[0] == CMD_SET_MODE).unwrap().data[1];
+        bus.inbox.push_back(ack(1, CMD_SET_MODE, seq.wrapping_add(1), 0));
         session.poll(12, &mut bus);
-        assert!(bus.sent.iter().any(|f| f.id == ids(1).gains));
-        let gain = bus.sent.iter().rev().find(|f| f.id == ids(1).gains).unwrap();
-        bus.inbox.push_back(ack(1, CMD_SET_GAINS, gain.data[1], 0));
+        assert!(bus.sent.iter().all(|f| !is_realtime(f.id)));
+        bus.inbox.push_back(ack(1, CMD_SET_MODE, seq, 0));
         session.poll(13, &mut bus);
-        let motion = bus.sent.iter().rev().find(|f| f.id == ids(1).motion).unwrap();
-        let nm = i16::from_le_bytes([motion.data[6], motion.data[7]]) as f64 * 0.001;
-        assert!((nm - 2.0 * 0.23 * 8.0).abs() < 0.001);
+        session.poll(14, &mut bus);
+        assert!(bus.sent.iter().all(|f| f.id != ids(1).gains));
+        let iq = bus.sent.iter().find(|f| f.id == ids(1).iq_cmd).unwrap();
+        assert_eq!(iq.data, [0xd0, 0x07, 0, 0, 0, 0, 0, 0]);
+        assert!(bus.sent.iter().all(|f| f.id != ids(1).motion));
+        assert!(session.devices[&1].direct_current);
 
         let (mut session, mut bus) = fresh();
         negotiate(&mut session, &mut bus, 0);
         bus.sent.clear();
-        session.command(cur(1.0, false), 20, &mut bus).unwrap();
+        session.command(cur(1.0), 20, &mut bus).unwrap();
         session.poll(20, &mut bus);
-        let seq = bus.sent[0].data[1];
-        bus.inbox.push_back(ack(1, CMD_SET_MODE, seq, 3));
+        let step = bus.sent.last().unwrap().data;
+        bus.inbox.push_back(ack(1, step[0], step[1], 3));
         session.poll(21, &mut bus);
-        assert!(bus.sent.iter().all(|f| f.id != ids(1).motion));
+        session.poll(22, &mut bus);
+        assert!(bus.sent.iter().all(|f| !is_realtime(f.id)));
     }
 
     #[test]
-    fn node_switch_discards_config_and_legacy_skips_current() {
+    fn missing_direct_iq_capability_blocks_current_before_setup() {
+        let (mut session, mut bus) = fresh();
+        negotiate(&mut session, &mut bus, 0);
+        for capability in [Some(false), None] {
+            session.devices.get_mut(&1).unwrap().config.direct_iq = capability;
+            bus.sent.clear();
+            assert!(session.command(cur(0.0), 10, &mut bus).is_err());
+            session.poll(10, &mut bus);
+            assert!(bus.sent.is_empty());
+        }
+    }
+
+    #[test]
+    fn motion_needs_torque_scale_and_uses_it() {
+        let (mut session, mut bus) = fresh();
+        negotiate(&mut session, &mut bus, 0);
+        session.devices.get_mut(&1).unwrap().config.torque_exp = None;
+        let motion = Target::Motion { pos: 0.0, vel: 0.0, ff: 1.0, rate: 100.0 };
+        assert!(session.command(Command::Drive(motion), 10, &mut bus).is_err());
+        session.devices.get_mut(&1).unwrap().config.torque_exp = Some(1);
+        session.command(Command::Drive(motion), 11, &mut bus).unwrap();
+        settle(&mut session, &mut bus, 12);
+        let scale = TorqueScale::from_exponent(1).unwrap();
+        assert_eq!(session.devices[&1].cyclic.as_ref().unwrap().payload, pack_motion(0.0, 0.0, 1.0, scale));
+    }
+
+    #[test]
+    fn node_switch_discards_config() {
         let (mut session, mut bus) = fresh();
         negotiate(&mut session, &mut bus, 0);
         session.command(Command::SetNodeId { new_id: 2 }, 30, &mut bus).unwrap();
@@ -2115,57 +2156,34 @@ mod tests {
         assert!(session.devices.get(&1).is_none());
         assert!(session.devices[&2].config.i_limit.is_none());
         assert!(session.devices[&2].inner.is_none());
-
-        let (mut session, mut bus) = fresh();
-        session.command(Command::Query(1), 0, &mut bus).unwrap();
-        session.poll(0, &mut bus);
-        let seq = bus.sent[0].data[1];
-        bus.inbox.push_back(ack(1, CMD_GET_DEVICE_INFO, seq, 1));
-        bus.inbox.push_back(status_frame(1, 0));
-        session.poll(1, &mut bus);
-        assert!(session.devices[&1].inner.is_none());
-        assert!(!session.devices[&1].current_ready_like());
-        assert!(bus.sent.iter().all(|f| f.data[0] != CMD_GET_CURRENT_CONFIG));
     }
 
     #[test]
     fn stop_and_disconnect_zero_only_direct_current() {
         let (mut session, mut bus) = fresh();
         negotiate(&mut session, &mut bus, 0);
-        session.command(cur(1.0, true), 10, &mut bus).unwrap();
-        session.poll(10, &mut bus);
-        let mode_seq = bus.sent.iter().rev().find(|f| f.data[0] == CMD_SET_MODE).unwrap().data[1];
-        bus.inbox.push_back(ack(1, CMD_SET_MODE, mode_seq, 0));
-        session.poll(11, &mut bus);
-        let gain_seq = bus.sent.iter().rev().find(|f| f.id == ids(1).gains).unwrap().data[1];
-        bus.inbox.push_back(ack(1, CMD_SET_GAINS, gain_seq, 0));
-        session.poll(12, &mut bus);
+        session.command(cur(0.0), 10, &mut bus).unwrap();
+        let now = settle(&mut session, &mut bus, 10);
         assert!(session.devices[&1].direct_current);
+        session.command(Command::Retarget(Target::Current { amps: -0.125, rate: 200.0 }), now, &mut bus).unwrap();
+        let cycle = session.devices[&1].cyclic.as_ref().unwrap();
+        assert_eq!((cycle.can_id, cycle.payload), (ids(1).iq_cmd, [0x83, 0xff, 0, 0, 0, 0, 0, 0]));
         bus.sent.clear();
-        session.command(Command::Stop, 13, &mut bus).unwrap();
-        assert_eq!(bus.sent.last().unwrap().data, [0; 8]);
+        session.command(Command::Stop, now + 1, &mut bus).unwrap();
+        assert_eq!(bus.sent.last().unwrap(), &Frame { id: ids(1).iq_cmd, data: [0; 8] });
         assert!(!session.devices[&1].direct_current);
 
-        session.command(Command::Select(2), 14, &mut bus).unwrap();
-        session.command(Command::Query(2), 14, &mut bus).unwrap();
-        bus.inbox.push_back(status_frame(2, 0x20));
-        session.poll(14, &mut bus);
-        session.command(Command::Select(2), 15, &mut bus).unwrap();
-        session.command(vel(1.0, 100.0), 15, &mut bus).unwrap();
-        session.command(Command::Select(1), 16, &mut bus).unwrap();
-        session.command(cur(1.0, false), 16, &mut bus).unwrap();
-        session.poll(16, &mut bus);
-        let mode_seq = bus.sent.iter().rev().find(|f| f.id == ids(1).mgmt && f.data[0] == CMD_SET_MODE).unwrap().data[1];
-        bus.inbox.push_back(ack(1, CMD_SET_MODE, mode_seq, 0));
-        session.poll(17, &mut bus);
-        let gain_seq = bus.sent.iter().rev().find(|f| f.id == ids(1).gains).unwrap().data[1];
-        bus.inbox.push_back(ack(1, CMD_SET_GAINS, gain_seq, 0));
-        session.poll(18, &mut bus);
+        negotiate_node(&mut session, &mut bus, 2, 0, 0x20, 20);
+        session.command(Command::Select(2), 30, &mut bus).unwrap();
+        session.command(vel(1.0, 100.0), 30, &mut bus).unwrap();
+        session.command(Command::Select(1), 31, &mut bus).unwrap();
+        session.command(cur(1.0), 31, &mut bus).unwrap();
+        let now = settle(&mut session, &mut bus, 32);
         assert!(session.devices[&1].direct_current);
         assert!(session.devices[&2].cyclic.is_some());
         bus.sent.clear();
-        session.disconnect(&mut bus, 19);
-        assert!(bus.sent.iter().any(|f| f.id == ids(1).motion && f.data == [0; 8]));
+        session.disconnect(&mut bus, now + 1);
+        assert!(bus.sent.iter().any(|f| f.id == ids(1).iq_cmd && f.data == [0; 8]));
         assert!(bus.sent.iter().all(|f| f.id != ids(2).vel));
     }
 
@@ -2173,31 +2191,25 @@ mod tests {
     fn inner_switch_zeros_first_and_setup_timeout_cancels() {
         let (mut session, mut bus) = fresh();
         negotiate(&mut session, &mut bus, 0);
-        session.command(cur(1.0, true), 10, &mut bus).unwrap();
-        session.poll(10, &mut bus);
-        let mode_seq = bus.sent.iter().find(|f| f.data[0] == CMD_SET_MODE).unwrap().data[1];
-        bus.inbox.push_back(ack(1, CMD_SET_MODE, mode_seq, 0));
-        session.poll(11, &mut bus);
-        let gain_seq = bus.sent.iter().rev().find(|f| f.id == ids(1).gains).unwrap().data[1];
-        bus.inbox.push_back(ack(1, CMD_SET_GAINS, gain_seq, 0));
-        session.poll(12, &mut bus);
+        session.command(cur(1.0), 10, &mut bus).unwrap();
+        settle(&mut session, &mut bus, 10);
         bus.sent.clear();
         session.command(Command::InnerLoop { mode: 0 }, 20, &mut bus).unwrap();
-        assert_eq!(bus.sent[0].data, [0; 8]);
+        assert_eq!(bus.sent[0], Frame { id: ids(1).iq_cmd, data: [0; 8] });
         session.poll(20, &mut bus);
         assert!(bus.sent.iter().any(|f| f.data[0] == CMD_SET_INNER_LOOP));
         assert!(session.devices[&1].cyclic.is_none());
 
         let (mut session, mut bus) = fresh();
         negotiate(&mut session, &mut bus, 0);
-        session.command(cur(1.0, false), 10, &mut bus).unwrap();
+        session.command(cur(1.0), 10, &mut bus).unwrap();
         session.poll(10, &mut bus);
         let seq = bus.sent.last().unwrap().data[1];
         let cmd = bus.sent.last().unwrap().data[0];
         session.poll(10 + SETUP_TIMEOUT_US + 1, &mut bus);
         bus.inbox.push_back(ack(1, cmd, seq, 0));
         session.poll(10 + SETUP_TIMEOUT_US + 2, &mut bus);
-        assert!(bus.sent.iter().all(|f| f.id != ids(1).motion || f.data == [0; 8]));
+        assert!(bus.sent.iter().all(|f| !is_realtime(f.id) || f.data == [0; 8]));
     }
 
     #[test]
@@ -2217,6 +2229,14 @@ mod tests {
     }
 
     #[test]
+    fn voltage_loop_device_reads_torque_scale() {
+        let (mut session, mut bus) = fresh();
+        negotiate_node(&mut session, &mut bus, 1, 0, 0x20, 0);
+        assert!(session.devices[&1].config.torque_scale().is_ok());
+        assert!(session.devices[&1].config_label.contains("电压内环"));
+    }
+
+    #[test]
     fn scan_paces_node_probes() {
         let (mut session, mut bus) = fresh();
         session.command(Command::Scan, 0, &mut bus).unwrap();
@@ -2233,42 +2253,58 @@ mod tests {
     #[test]
     fn overload_warns_without_dropping() {
         let (mut session, mut bus) = fresh();
-        session.command(Command::Query(1), 0, &mut bus).unwrap();
-        session.command(Command::Query(2), 0, &mut bus).unwrap();
-        bus.inbox.push_back(status_frame(1, 0));
-        bus.inbox.push_back(status_frame(2, 0x20));
-        session.poll(0, &mut bus);
+        negotiate(&mut session, &mut bus, 0);
+        negotiate_node(&mut session, &mut bus, 2, 0, 0x20, 0);
         session.command(Command::Select(1), 1, &mut bus).unwrap();
         let motion = Target::Motion { pos: 0.0, vel: 0.0, ff: 0.0, rate: 2000.0 };
-        session.command(Command::Drive { target: motion, cyclic: true }, 1, &mut bus).unwrap();
+        session.command(Command::Drive(motion), 1, &mut bus).unwrap();
         session.command(Command::Select(2), 1, &mut bus).unwrap();
         session.command(vel(1.0, 2000.0), 1, &mut bus).unwrap();
+        let now = settle(&mut session, &mut bus, 2);
         assert!(session.overload());
-        session.poll(1, &mut bus);
         let before = bus.sent.len();
-        session.poll(1 + 500, &mut bus);
+        session.poll(now + 500, &mut bus);
         assert!(bus.sent.len() >= before);
     }
 
     #[test]
     fn retarget_updates_running_cycle_in_place() {
         let (mut session, mut bus) = fresh();
-        session.command(Command::Query(1), 0, &mut bus).unwrap();
-        bus.inbox.push_back(status_frame(1, 0x20));
-        session.poll(0, &mut bus);
-        session.command(vel(1.0, 100.0), 0, &mut bus).unwrap();
-        session.poll(0, &mut bus);
+        negotiate_node(&mut session, &mut bus, 1, 0, 0x20, 0);
+        session.command(vel(1.0, 100.0), 10, &mut bus).unwrap();
+        let now = settle(&mut session, &mut bus, 10);
         let next = session.devices[&1].cyclic.as_ref().unwrap().next_us;
-        session.command(vel(2.0, 100.0), 1, &mut bus).unwrap();
+        session.command(vel(2.0, 100.0), now, &mut bus).unwrap();
         assert_eq!(session.devices[&1].cyclic.as_ref().unwrap().next_us, next);
-        session.command(Command::Retarget(Target::Velocity { vel: 3.0, rate: 100.0 }), 1, &mut bus).unwrap();
-        session.command(Command::Retarget(Target::Position { pos: 9.0, max_vel: 1.0, rate: 100.0 }), 1, &mut bus).unwrap();
+        session.command(Command::Retarget(Target::Velocity { vel: 3.0, rate: 100.0 }), now, &mut bus).unwrap();
+        session.command(Command::Retarget(Target::Position { pos: 9.0, max_vel: 1.0, rate: 100.0 }), now, &mut bus).unwrap();
         let cyclic = session.devices[&1].cyclic.as_ref().unwrap();
         assert_eq!(cyclic.payload, pack_velocity(3.0));
         assert_eq!(cyclic.next_us, next);
         bus.sent.clear();
         session.poll(next, &mut bus);
         assert!(bus.sent.iter().any(|f| f.id == ids(1).vel && f.data == pack_velocity(3.0)));
+    }
+
+    #[test]
+    fn realtime_targets_set_lease_before_cycling() {
+        let (mut session, mut bus) = fresh();
+        negotiate_node(&mut session, &mut bus, 1, 0, 0x20, 0);
+        assert!(session.command(vel(1.0, 7.0), 2, &mut bus).is_err());
+
+        bus.sent.clear();
+        session.command(vel(1.0, 200.0), 3, &mut bus).unwrap();
+        session.poll(3, &mut bus);
+        let lease = *bus.sent.iter().find(|f| f.data[0] == CMD_SET_CMD_TIMEOUT).unwrap();
+        assert_eq!(&lease.data[2..4], &40u16.to_le_bytes());
+        assert!(bus.sent.iter().all(|f| f.id != ids(1).vel));
+        settle(&mut session, &mut bus, 4);
+        assert!(bus.sent.iter().any(|f| f.id == ids(1).vel));
+
+        bus.sent.clear();
+        session.command(Command::Retarget(Target::Velocity { vel: 1.0, rate: 20.0 }), 20, &mut bus).unwrap();
+        assert_eq!(bus.sent[0].data[0], CMD_SET_CMD_TIMEOUT);
+        assert_eq!(&bus.sent[0].data[2..4], &400u16.to_le_bytes());
     }
 
     #[test]
@@ -2286,23 +2322,27 @@ mod tests {
     #[test]
     fn drive_switches_outer_mode_before_sending() {
         let (mut session, mut bus) = fresh();
-        session.command(Command::Query(1), 0, &mut bus).unwrap();
-        bus.inbox.push_back(status_frame(1, 0));
-        session.poll(0, &mut bus);
+        negotiate_node(&mut session, &mut bus, 1, 0, 0, 0);
         bus.sent.clear();
         let target = Target::Position { pos: 1.0, max_vel: 2.0, rate: 100.0 };
-        session.command(Command::Drive { target, cyclic: false }, 10, &mut bus).unwrap();
+        session.command(Command::Drive(target), 10, &mut bus).unwrap();
         session.poll(10, &mut bus);
+        let lease = *bus.sent.iter().find(|f| f.data[0] == CMD_SET_CMD_TIMEOUT).unwrap();
+        bus.inbox.push_back(ack(1, CMD_SET_CMD_TIMEOUT, lease.data[1], 0));
+        session.poll(11, &mut bus);
         assert!(bus.sent.iter().all(|f| f.id != ids(1).pos));
-        let mode = bus.sent.iter().find(|f| f.data[0] == CMD_SET_MODE).unwrap();
+        let mode = *bus.sent.iter().find(|f| f.data[0] == CMD_SET_MODE).unwrap();
         assert_eq!(mode.data[2], MODE_POSITION);
         bus.inbox.push_back(ack(1, CMD_SET_MODE, mode.data[1], 0));
-        session.poll(11, &mut bus);
+        session.poll(12, &mut bus);
+        session.poll(13, &mut bus);
         assert!(bus.sent.iter().any(|f| f.id == ids(1).pos && f.data == pack_position(1.0, 2.0)));
         assert_eq!(session.devices[&1].mode, Some(MODE_POSITION));
+
+        session.command(Command::Stop, 14, &mut bus).unwrap();
         bus.sent.clear();
-        session.command(Command::Drive { target, cyclic: false }, 12, &mut bus).unwrap();
-        session.poll(12, &mut bus);
+        session.command(Command::Drive(target), 15, &mut bus).unwrap();
+        session.poll(15, &mut bus);
         assert!(bus.sent.iter().all(|f| f.data[0] != CMD_SET_MODE || f.id != ids(1).mgmt));
         assert!(bus.sent.iter().any(|f| f.id == ids(1).pos));
     }
@@ -2311,16 +2351,15 @@ mod tests {
     fn on_targets_node_without_changing_selection() {
         let (mut session, mut bus) = fresh();
         for id in [1u8, 2] {
-            session.command(Command::Query(id), 0, &mut bus).unwrap();
-            bus.inbox.push_back(status_frame(id, 0x20));
+            negotiate_node(&mut session, &mut bus, id, 0, 0x20, 0);
         }
-        session.poll(0, &mut bus);
         session.command(Command::Select(1), 1, &mut bus).unwrap();
         session.command(Command::On(2, Box::new(vel(1.0, 100.0))), 1, &mut bus).unwrap();
+        settle(&mut session, &mut bus, 2);
         assert_eq!(session.selected, Some(1));
         assert!(session.devices[&2].cyclic.is_some());
         assert!(session.devices[&1].cyclic.is_none());
-        session.command(Command::On(2, Box::new(Command::Stop)), 2, &mut bus).unwrap();
+        session.command(Command::On(2, Box::new(Command::Stop)), 20, &mut bus).unwrap();
         assert!(session.devices[&2].cyclic.is_none());
     }
 
@@ -2343,35 +2382,47 @@ mod tests {
         assert!(bus.sent.is_empty());
     }
 
-    fn ext_device(session: &mut BusSession, bus: &mut Mock, node: u8, byte7: u8) {
-        session.command(Command::Query(node), 0, bus).unwrap();
-        session.poll(0, bus);
-        let seq = bus.sent.iter().rev().find(|f| f.id == ids(node).mgmt && f.data[0] == CMD_GET_DEVICE_INFO).unwrap().data[1];
-        bus.inbox.push_back(info_frame(node, seq, CAP_CONTROL_EXT));
-        bus.inbox.push_back(status_frame(node, byte7));
-        session.poll(1, bus);
+    #[test]
+    fn consecutive_transport_failures_mark_the_link_lost_until_a_frame_arrives() {
+        struct Dead;
+        impl CanBus for Dead {
+            fn send(&mut self, _: &Frame) -> Result<(), CanError> { Err(CanError::new("unplugged")) }
+            fn recv_timeout(&mut self, _: Duration) -> Result<Option<Frame>, CanError> {
+                Err(CanError::new("unplugged"))
+            }
+            fn shutdown(&mut self) -> Result<(), CanError> { Ok(()) }
+        }
+        let (mut session, mut bus) = fresh();
+        for t in 0..LINK_LOST_ERRORS as u64 {
+            assert!(!session.link_lost());
+            session.poll(t, &mut Dead);
+        }
+        assert!(session.link_lost());
+        bus.inbox.push_back(status_frame(1, 0));
+        session.poll(LINK_LOST_ERRORS as u64, &mut bus);
+        assert!(!session.link_lost());
     }
 
     #[test]
     fn stop_disables_and_stop_all_broadcasts() {
         let (mut session, mut bus) = fresh();
-        ext_device(&mut session, &mut bus, 1, 0x20);
+        negotiate_node(&mut session, &mut bus, 1, 0, 0x20, 0);
         session.command(vel(1.0, 100.0), 2, &mut bus).unwrap();
-        session.poll(2, &mut bus);
+        let now = settle(&mut session, &mut bus, 2);
         bus.sent.clear();
-        session.command(Command::Stop, 3, &mut bus).unwrap();
-        session.poll(3, &mut bus);
+        session.command(Command::Stop, now, &mut bus).unwrap();
+        session.poll(now, &mut bus);
         assert!(session.devices[&1].cyclic.is_none());
         assert!(bus.sent.iter().any(|f| f.id == ids(1).mgmt && f.data[0] == CMD_DISABLE));
         bus.sent.clear();
-        session.command(Command::StopAll, 4, &mut bus).unwrap();
+        session.command(Command::StopAll, now + 1, &mut bus).unwrap();
         assert!(bus.sent.iter().any(|f| f.id == CAN_BROADCAST && f.data == pack_mgmt(CMD_DISABLE, 0, 0)));
     }
 
     #[test]
-    fn idle_ext_device_polls_feedback_and_fault_stops_cycle() {
+    fn idle_device_polls_feedback_and_fault_stops_cycle() {
         let (mut session, mut bus) = fresh();
-        ext_device(&mut session, &mut bus, 1, 0x20);
+        negotiate_node(&mut session, &mut bus, 1, 0, 0x20, 0);
         session.command(Command::Telemetry { status_hz: 0.0, current_hz: 0.0, feedback_hz: 10.0 }, 10, &mut bus).unwrap();
         bus.sent.clear();
         for step in 0..100u64 {
@@ -2380,14 +2431,16 @@ mod tests {
         assert_eq!(bus.sent.iter().filter(|f| f.data[0] == CMD_GET_FEEDBACK).count(), 1);
 
         session.command(vel(1.0, 100.0), 200_000, &mut bus).unwrap();
+        let now = settle(&mut session, &mut bus, 200_000);
+        assert!(session.devices[&1].cyclic.is_some());
         bus.sent.clear();
-        session.poll(400_000, &mut bus);
+        session.poll(now + 200_000, &mut bus);
         assert!(bus.sent.iter().all(|f| f.data[0] != CMD_GET_FEEDBACK || f.id != ids(1).mgmt));
         let mut fault = status_frame(1, 0x20);
-        fault.data[0] = 0x03;
+        fault.data[0] = STATE_FAULT;
         fault.data[1] = 0x02;
         bus.inbox.push_back(fault);
-        session.poll(400_001, &mut bus);
+        session.poll(now + 200_001, &mut bus);
         assert!(session.devices[&1].cyclic.is_none());
         assert_eq!(session.devices[&1].fault, 0x02);
     }
@@ -2402,29 +2455,18 @@ mod tests {
         assert!((stable_reading(Some(23.8), &mut hold, 0.1, 3.0) - 0.1).abs() < 1e-9);
     }
 
-    /** 多圈未建立只对带能力 bit5 的设备解释；温度警告始终保留。 */
+    /** 状态帧只保留已定义的警告位。 */
     #[test]
-    fn warning_bits_need_capability() {
+    fn status_keeps_only_defined_warning_bits() {
         let (mut session, mut bus) = fresh();
-        ext_device(&mut session, &mut bus, 1, 0x20 | WARN_ABS_UNKNOWN | WARN_TEMP);
-        assert_eq!(session.devices[&1].warn, WARN_TEMP);
-
-        session.command(Command::Query(2), 10, &mut bus).unwrap();
-        session.poll(10, &mut bus);
-        let seq = bus.sent.iter().rev().find(|f| f.id == ids(2).mgmt && f.data[0] == CMD_GET_DEVICE_INFO).unwrap().data[1];
-        bus.inbox.push_back(info_frame(2, seq, CAP_CONTROL_EXT | CAP_POSITION_WARN));
-        bus.inbox.push_back(status_frame(2, 0x20 | WARN_ABS_UNKNOWN | WARN_TEMP | 0x02));
-        session.poll(11, &mut bus);
-        assert_eq!(session.devices[&2].warn, WARN_ABS_UNKNOWN | WARN_TEMP);
-        assert_eq!(session.devices[&2].mode, Some(1));
-        bus.inbox.push_back(status_frame(2, 0x20));
-        session.poll(12, &mut bus);
-        assert_eq!(session.devices[&2].warn, 0);
-    }
-
-    impl Device {
-        fn current_ready_like(&self) -> bool {
-            self.supports_current && self.inner == Some(INNER_LOOP_CURRENT)
-        }
+        negotiate_node(&mut session, &mut bus, 1, 0, 0x20 | WARN_ABS_UNKNOWN | WARN_TEMP | 0x08, 0);
+        assert_eq!(session.devices[&1].warn, WARN_ABS_UNKNOWN | WARN_TEMP);
+        assert_eq!(session.devices[&1].mode, Some(1));
+        bus.inbox.push_back(status_frame(1, 0x20 | WARN_BUS_VOLTAGE | WARN_CURRENT_LIMIT));
+        session.poll(5, &mut bus);
+        assert_eq!(session.devices[&1].warn, WARN_BUS_VOLTAGE | WARN_CURRENT_LIMIT);
+        bus.inbox.push_back(status_frame(1, 0x20));
+        session.poll(6, &mut bus);
+        assert_eq!(session.devices[&1].warn, 0);
     }
 }

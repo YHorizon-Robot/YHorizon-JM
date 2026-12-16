@@ -1,0 +1,16 @@
+Measured regression fixture: YH-JM-4310, 14 pole pairs, encoder direction -1,
+gear ratio 10, MT6701 16384 counts/revolution, 24 V bus, 867 mV ENC excitation.
+Captured 2026-12-07 on the fixed unloaded bench. No correction was applied
+during acquisition. Both pairs are independent runs at the same excitation.
+
+Binary layout: four consecutive sweeps, 740 samples each. Each sample is three
+little-endian u16: main encoder raw, auxiliary raw (unused), commanded electrical
+angle in 65536 counts/revolution. Sweep order: train forward, train reverse,
+independent check forward, independent check reverse. Total 17760 bytes.
+
+The original strict forward/reverse coefficient comparison rejected this data
+(15.07 mrad difference versus 12 mrad limit). The fitted common component is
+about [0.5575,31.3517] mrad and direction-odd component [-7.5225,-0.3903] mrad.
+Independent common component is [0.6315,31.3829] mrad. The frozen common
+correction reduces both held-out angular RMS values from about 23 to 6 mrad.
+These are sweep tracking residuals, not independent proof of shaft accuracy.

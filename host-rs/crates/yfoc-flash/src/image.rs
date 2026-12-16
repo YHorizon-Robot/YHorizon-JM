@@ -34,7 +34,48 @@ pub(crate) fn read_image(path: &Path, board: Board, overwrite_nv: bool) -> Resul
     for block in &blocks {
         check_range(block.address, block.data.len() as u64, board, overwrite_nv)?;
     }
+    check_ident(&blocks, board)?;
     Ok(blocks)
+}
+
+/**
+ * @brief 镜像须含且只含一份板卡标识 {IMAGE_IDENT_MAGIC, 板卡号, ~板卡号}，且板卡号与所选板卡一致。
+ */
+fn check_ident(blocks: &[ImageBlock], board: Board) -> Result<(), String> {
+    let mut found = Vec::new();
+    for (address, data) in contiguous(blocks) {
+        let skip = (4 - (address % 4) as usize) % 4;
+        for record in data.get(skip..).unwrap_or_default().chunks_exact(4).collect::<Vec<_>>().windows(3) {
+            let [magic, id, check] = [0, 1, 2].map(|i| u32::from_le_bytes(record[i].try_into().expect("four bytes")));
+            if magic == yfoc_protocol::IMAGE_IDENT_MAGIC && id == !check {
+                found.push(id);
+            }
+        }
+    }
+    match found[..] {
+        [] => Err("固件里没有板卡标识，不是本项目当前版本的镜像".into()),
+        [id] if id == u32::from(board.id()) => Ok(()),
+        [id] => Err(format!(
+            "固件是为 {} 编译的，与所选板卡 {} 不符",
+            u8::try_from(id).map_or_else(|_| format!("未知板卡 {id}"), yfoc_protocol::board_name),
+            board.label()
+        )),
+        _ => Err("固件里有多份板卡标识，无法确认目标板卡".into()),
+    }
+}
+
+/** @brief 把地址相接的数据块拼成连续段（HEX 每条记录只有十几个字节）。 */
+fn contiguous(blocks: &[ImageBlock]) -> Vec<(u64, Vec<u8>)> {
+    let mut sorted: Vec<_> = blocks.iter().filter(|block| !block.data.is_empty()).collect();
+    sorted.sort_by_key(|block| block.address);
+    let mut runs: Vec<(u64, Vec<u8>)> = Vec::new();
+    for block in sorted {
+        match runs.last_mut() {
+            Some((start, data)) if *start + data.len() as u64 == block.address => data.extend_from_slice(&block.data),
+            _ => runs.push((block.address, block.data.clone())),
+        }
+    }
+    runs
 }
 
 fn check_range(start: u64, len: u64, board: Board, overwrite_nv: bool) -> Result<(), String> {
@@ -90,11 +131,22 @@ mod tests {
         ihex::create_object_file_representation(records).expect("hex")
     }
 
+    fn ident(board: Board) -> Vec<u8> {
+        let id = u32::from(board.id());
+        [yfoc_protocol::IMAGE_IDENT_MAGIC, id, !id].iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    fn bin_with(board: Board, len: usize) -> Vec<u8> {
+        let mut image = vec![0u8; len];
+        image[0x200..0x20C].copy_from_slice(&ident(board));
+        image
+    }
+
     #[test]
     fn bin_inside_code_region_is_ok() {
         let dir = std::env::temp_dir();
         let path = dir.join("yfoc-flash-small.bin");
-        fs::write(&path, vec![0u8; 1024]).unwrap();
+        fs::write(&path, bin_with(Board::YhJm, 1024)).unwrap();
         assert!(check_image(&path, Board::YhJm, false).is_ok());
         let _ = fs::remove_file(path);
     }
@@ -102,7 +154,7 @@ mod tests {
     #[test]
     fn bin_covering_nv_is_rejected() {
         let path = std::env::temp_dir().join("yfoc-flash-full.bin");
-        fs::write(&path, vec![0u8; Board::YhJm.flash_size() as usize]).unwrap();
+        fs::write(&path, bin_with(Board::YhJm, Board::YhJm.flash_size() as usize)).unwrap();
         let err = check_image(&path, Board::YhJm, false).unwrap_err();
         assert!(err.contains("标定页"), "{err}");
         assert!(check_image(&path, Board::YhJm, true).is_ok());
@@ -125,14 +177,32 @@ mod tests {
 
     #[test]
     fn hex_in_code_region_is_ok() {
+        let record = ident(Board::YhJm2);
         let text = hex_of(&[
             ihex::Record::ExtendedLinearAddress(0x0800),
             ihex::Record::Data { offset: 0, value: vec![0xAA; 16] },
+            ihex::Record::Data { offset: 0x200, value: record[..6].to_vec() },
+            ihex::Record::Data { offset: 0x206, value: record[6..].to_vec() },
             ihex::Record::EndOfFile,
         ]);
         let path = std::env::temp_dir().join("yfoc-flash-code.hex");
         fs::write(&path, text).unwrap();
-        assert!(check_image(&path, Board::YhJm, false).is_ok());
+        assert!(check_image(&path, Board::YhJm2, false).is_ok());
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn image_for_another_board_or_without_ident_is_rejected() {
+        let path = std::env::temp_dir().join("yfoc-flash-ident.bin");
+        fs::write(&path, bin_with(Board::YhJm2, 1024)).unwrap();
+        let err = check_image(&path, Board::YhJm, false).unwrap_err();
+        assert!(err.contains("YH_JM2") && err.contains("YH_JM"), "{err}");
+        fs::write(&path, vec![0u8; 1024]).unwrap();
+        assert!(check_image(&path, Board::YhJm, false).unwrap_err().contains("没有板卡标识"));
+        let mut twice = bin_with(Board::YhJm, 1024);
+        twice[0x300..0x30C].copy_from_slice(&ident(Board::YhJm));
+        fs::write(&path, twice).unwrap();
+        assert!(check_image(&path, Board::YhJm, false).unwrap_err().contains("多份"));
         let _ = fs::remove_file(path);
     }
 }

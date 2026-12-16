@@ -10,7 +10,7 @@ use eframe::egui::{
 use egui_plot::{Corner, Legend, Line, Plot, PlotPoints};
 
 use yfoc_can::{interface_names, is_implemented, list_channels, BITRATES};
-use yfoc_protocol::{WARN_ABS_UNKNOWN, WARN_TEMP};
+use yfoc_protocol::{WARN_ABS_UNKNOWN, WARN_BUS_VOLTAGE, WARN_CURRENT_LIMIT, WARN_TEMP};
 
 use crate::scope::Channel;
 use crate::session::{cmds, Command, CyclicKind, DeviceSnap, ScopeSnap, Snapshot, Target, DEFAULT_FEEDBACK_HZ, DEFAULT_STATUS_HZ};
@@ -198,6 +198,7 @@ impl HostApp {
 
 impl eframe::App for HostApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.flash.guard_close(ctx);
         let snap = self.link.snapshot();
         let flashing = self.page == Page::Flash && self.flash.active();
         let refresh = if flashing { 80 } else if snap.connected { 16 } else { 500 };
@@ -221,18 +222,22 @@ impl eframe::App for HostApp {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(BG).inner_margin(Margin::same(14)))
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    match self.page {
-                        Page::Motor => {
-                            self.overview(ui, &snap);
-                            ui.add_space(12.0);
-                            self.detail(ui, &snap);
+                let height = ui.available_height();
+                egui::ScrollArea::vertical()
+                    .id_salt(self.page == Page::Commission)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        match self.page {
+                            Page::Motor => {
+                                self.overview(ui, &snap);
+                                ui.add_space(12.0);
+                                self.detail(ui, &snap);
+                            }
+                            Page::Flash => self.flash_screen(ui, snap.connected || self.link.can_in_use()),
+                            Page::Commission => self.commission_screen(ui, &snap, height),
+                            Page::MultiAxis => self.multi_axis_screen(ui, &snap),
                         }
-                        Page::Flash => self.flash_screen(ui, snap.connected || self.link.can_in_use()),
-                        Page::Commission => self.commission_screen(ui, &snap),
-                        Page::MultiAxis => self.multi_axis_screen(ui, &snap),
-                    }
-                });
+                    });
             });
         if let Some(error) = &snap.error {
             egui::Window::new(RichText::new("提示").font(theme::bold(15.0)))
@@ -299,7 +304,7 @@ impl HostApp {
                     ui.add_space(4.0);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.label(RichText::new("YHorizon-JM 电机上位机").font(theme::bold(15.5)).color(TEXT));
+                        ui.label(RichText::new("YFOCV3 电机上位机").font(theme::bold(15.5)).color(TEXT));
                         ui.label(RichText::new("YHorizon-Robot · 元驭机器人").size(11.0).color(MUTED));
                     });
                     ui.add_space(18.0);
@@ -544,7 +549,7 @@ impl HostApp {
                     CyclicKind::Motion => {
                         changed |= value(ui, "位置", &mut d.motion_pos, " rad", 0.01, -1e4..=1e4);
                         changed |= value(ui, "速度", &mut d.motion_vel, " rad/s", 0.05, -1e4..=1e4);
-                        changed |= value(ui, "前馈", &mut d.motion_ff, " Nm", 0.01, -32.767..=32.767);
+                        changed |= value(ui, "输出轴力矩前馈", &mut d.motion_ff, " Nm", 0.01, -32.767..=32.767);
                     }
                     CyclicKind::Velocity => {
                         changed |= value(ui, "目标速度", &mut d.vel, " rad/s", 0.05, -1e4..=1e4);
@@ -554,10 +559,10 @@ impl HostApp {
                         changed |= value(ui, "最大速度", &mut d.pos_max, " rad/s", 0.1, 0.0..=1e4);
                     }
                     CyclicKind::Current => {
-                        changed |= value(ui, "电流指令", &mut d.amps, " A", 0.01, -100.0..=100.0);
+                        changed |= value(ui, "直接 Iq", &mut d.amps, " A", 0.01, -100.0..=100.0);
                     }
                 }
-                changed |= value(ui, "循环频率", &mut d.rate, " Hz", 1.0, 1.0..=2000.0);
+                changed |= value(ui, "循环频率", &mut d.rate, " Hz", 1.0, 10.0..=2000.0);
             });
             if changed && live {
                 self.link.command(Command::Retarget(self.drive.target()));
@@ -566,14 +571,11 @@ impl HostApp {
             let block = drive_block(dev, self.drive.kind);
             let can = block.is_none();
             ui.horizontal_wrapped(|ui| {
-                if ui.add_enabled(can, egui::Button::new("发送一次").min_size(Vec2::new(86.0, 30.0))).clicked() {
-                    self.link.command(Command::Drive { target: self.drive.target(), cyclic: false });
-                }
                 let start = if live { "循环中 · 立即更新" } else { "开始循环" };
                 if theme::primary(ui, can, start).clicked() {
-                    self.link.command(Command::Drive { target: self.drive.target(), cyclic: true });
+                    self.link.command(Command::Drive(self.drive.target()));
                 }
-                let stop = theme::danger(ui, dev.online, "停止").on_hover_text("停止循环；固件 1.3 起同时 DISABLE 关桥");
+                let stop = theme::danger(ui, dev.online, "停止").on_hover_text("停止循环并 DISABLE 关桥");
                 if stop.clicked() {
                     self.link.command(Command::Stop);
                 }
@@ -593,9 +595,6 @@ impl HostApp {
                 note(ui, &reason, YELLOW);
             } else {
                 note(ui, &drive_hint(dev, self.drive.kind), MUTED);
-            }
-            if dev.online && !dev.control_ext {
-                note(ui, "旧固件不支持 DISABLE：停止只是不再发送，电机会保持最后一帧目标。", YELLOW);
             }
             if self.drive.kind == CyclicKind::Motion {
                 if let Some(g) = &dev.gains[cmds::MODE_MOTION as usize] {
@@ -764,21 +763,17 @@ impl HostApp {
             for (name, cmd, tip) in [
                 ("清除故障", cmds::CMD_CLEAR_FAULT, "CLEAR_FAULT"),
                 ("设零点", cmds::CMD_SET_ZERO, "SET_ZERO：当前位置记为 0"),
-                ("开始校准", cmds::CMD_START_CALI, "START_CALI：会先停止本节点循环"),
                 ("读状态", cmds::CMD_GET_STATUS, "GET_STATUS"),
                 ("关桥 DISABLE", cmds::CMD_DISABLE, "停止循环并关桥，清除保持的目标；新实时命令自动恢复"),
                 ("读反馈", cmds::CMD_GET_FEEDBACK, "GET_FEEDBACK：回一帧位置/速度/输出轴力矩"),
             ] {
-                if cmd == cmds::CMD_START_CALI && dev.supports_commission {
-                    if ui.add_enabled(ready, egui::Button::new("校准与辨识")).clicked() {
-                        self.commission.select_node(dev.id);
-                        self.page = Page::Commission;
-                    }
-                    continue;
-                }
                 if ui.add_enabled(ready, egui::Button::new(name)).on_hover_text(tip).clicked() {
                     self.link.command(Command::Mgmt { cmd });
                 }
+            }
+            if dev.supports_commission && ui.add_enabled(ready, egui::Button::new("校准与辨识")).clicked() {
+                self.commission.select_node(dev.id);
+                self.page = Page::Commission;
             }
         });
         ui.add_space(10.0);
@@ -1102,7 +1097,7 @@ fn device_row(ui: &mut Ui, dev: &DeviceSnap, selected: bool, width: f32) -> RowA
     let mut action = RowAction::None;
     let mut child = ui.new_child(UiBuilder::new().max_rect(actions).layout(Layout::left_to_right(Align::Center)));
     child.spacing_mut().item_spacing.x = 6.0;
-    if dev.cyclic || dev.direct_current || (dev.online && dev.control_ext) {
+    if dev.cyclic || dev.direct_current || dev.online {
         let stop = egui::Button::new(RichText::new("停止").color(RED_HI)).stroke(Stroke::new(1.0_f32, RED)).small();
         if child.add(stop).clicked() {
             action = RowAction::Stop;
@@ -1140,6 +1135,12 @@ fn warn_text(warn: u8) -> String {
     if warn & WARN_TEMP != 0 {
         parts.push("过温");
     }
+    if warn & WARN_BUS_VOLTAGE != 0 {
+        parts.push("母线偏高");
+    }
+    if warn & WARN_CURRENT_LIMIT != 0 {
+        parts.push("热降额");
+    }
     if warn & WARN_ABS_UNKNOWN != 0 {
         parts.push("多圈未建立");
     }
@@ -1151,6 +1152,12 @@ fn warn_detail(warn: u8) -> String {
     let mut parts: Vec<&str> = Vec::new();
     if warn & WARN_TEMP != 0 {
         parts.push("板温警告：达到告警阈值，继续升高会过温故障关桥");
+    }
+    if warn & WARN_BUS_VOLTAGE != 0 {
+        parts.push("母线偏高：超过 55 V，制动回馈电流按比例收缩，60 V 过压关桥；请检查电源或加装泄放电阻");
+    }
+    if warn & WARN_CURRENT_LIMIT != 0 {
+        parts.push("热降额：电机 I²t 累计超过额定，电流上限暂降到额定值；持续过载会报 STALL_OVERLOAD 关桥，减小负载或等待冷却");
     }
     if warn & WARN_ABS_UNKNOWN != 0 {
         parts.push("多圈位置未建立：上电定圈失败，位置只在零点所在的那一圈内有效，设零点会被拒绝；停止后游标解码一致会自动补上，否则请重新校准");
@@ -1196,8 +1203,10 @@ fn drive_block(dev: &DeviceSnap, kind: CyclicKind) -> Option<String> {
         Some("该固件不支持直接电流。".into())
     } else if dev.inner != Some(cmds::INNER_LOOP_CURRENT) {
         Some("内环不是电流环，请先在右侧「电流环」页切换。".into())
-    } else if !dev.config.has_scale() {
+    } else if !dev.config.has_scale() || dev.config.direct_iq.is_none() {
         Some("电流配置未读到，请在「电流环」页点刷新配置。".into())
+    } else if dev.config.direct_iq == Some(false) {
+        Some("该板卡不支持独立 Iq 指令。".into())
     } else {
         None
     }
@@ -1210,12 +1219,14 @@ fn drive_hint(dev: &DeviceSnap, kind: CyclicKind) -> String {
         CyclicKind::Motion | CyclicKind::Current => cmds::MODE_MOTION,
     };
     let mode = match dev.mode {
+        Some(_) if kind == CyclicKind::Current => "发送前确认 Motion 外环并等待 ACK。".to_string(),
         Some(mode) if mode == want => "外环已匹配，直接发送。".to_string(),
         Some(_) => format!("当前外环 {}，发送前会自动切换并等待 ACK。", dev.mode_name),
         None => "外环未知，发送前会先设置外环并等待 ACK。".to_string(),
     };
     let extra = match kind {
-        CyclicKind::Current => " 直接电流会先清零 Motion 增益；停止或断开时补发 0 A。",
+        CyclicKind::Current => " 直接 Iq 不叠加齿槽补偿，停止或断开时补发 0 A。",
+        CyclicKind::Motion => " 前馈使用输出轴 Nm。电流内环启用齿槽表时，零增益和 0 Nm 也参与补偿。",
         _ => " 循环中修改数值（回车或拖动）立即替换正在发送的目标。",
     };
     format!("{mode}{extra}")
@@ -1228,7 +1239,6 @@ fn tab_info(ui: &mut Ui, dev: &DeviceSnap) {
             ("固件", if dev.fw.is_empty() { "—".into() } else { dev.fw.clone() }),
             ("能力", if dev.caps_text.is_empty() { "—".into() } else { dev.caps_text.clone() }),
             ("电流协议", if dev.supports_current { "支持".into() } else { "不支持".into() }),
-            ("运控扩展", if dev.control_ext { "支持 DISABLE / GET_FEEDBACK / 故障上报".into() } else { "不支持（旧固件，停止后保持最后目标）".into() }),
             ("状态", format!("{}（故障 {}）", dev.state_name, dev.fault_name)),
             ("警告", if dev.warn == 0 { "无".into() } else { warn_detail(dev.warn) }),
             ("外环 / 内环", format!("{} / {}", dev.mode_name, dev.inner_text)),

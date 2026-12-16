@@ -1,6 +1,6 @@
 # YHorizon-JM 电机上位机使用说明
 
-`yfoc-host` 是 JM1 关节电机的桌面调试工具，用 Rust 和 egui 写成。电脑通过 **经典 CAN（1 Mbit/s）** 查询节点、下发运动目标、观察反馈，也可以校准电机、做参数辨识、整定控制环和运行多轴位置轨迹。写入固件另走 **SWD 烧录器**。给自己的程序用的通信库在 [SDK](../sdk/README.md)。本文对应 Rust 上位机 **0.3.0**、YH_JM 板卡和使用 Motor Protocol V1.0 的 **1.6 固件**。YH_JM 默认启用电流内环。
+`yfoc-host` 是 JM1/JM2 关节电机的桌面调试工具，用 Rust 和 egui 写成。电脑通过 **经典 CAN（1 Mbit/s）** 查询节点、下发运动目标、观察反馈，也可以校准电机、做参数辨识、整定控制环和运行多轴位置轨迹。写入固件另走 **SWD 烧录器**。给自己的程序用的通信库在 [SDK](../sdk/README.md)。本文对应 Rust 上位机 **0.4.0**、YH_JM / YH_JM2 等 GD32F303 板卡和使用 Motor Protocol V1.0 的 **1.8 固件**。各型号默认启用电流内环。本仓库主分支上位机只使用 Motor Protocol V1.0，其它协议的兼容分支见[兼容协议分支](https://github.com/YHorizon-Robot/YHorizon-JM/blob/jm1-motor-protocol-compat/host-rs/README.md)。
 
 ![电机页全览，标出了选中节点、运行控制、参数和实时示波四个区域](images/motor-overview.png)
 
@@ -43,7 +43,7 @@ Linux 和 macOS 的启动命令为 `./target/release/yfoc-host`。Ubuntu 源码�
 
 - **速度**　输入输出轴目标速度（rad/s）。先在「增益」读取速度环 Kp、Ki。
 - **运动 MIT**　输入目标位置（rad）、速度（rad/s）和输出轴力矩前馈（Nm）。运控 Kp、Kd 都为零时，只有前馈项起作用。
-- **电流**　输入电流指令（A）。先在右侧「电流环」确认当前内环并「刷新配置」。上位机用设备的转矩常数和减速比把 A 换成输出轴 Nm，切到 Motion 并清零运控增益，收到确认后才发前馈。允许的电流幅值取设备限幅和 20 A 中的较小值。切回 MIT 控制前，重新读取并设置需要的 Kp、Kd。
+- **电流**　输入电流指令（A）。需要已确认的电流内环和配置页 2 的独立 Iq 能力位，上位机按有符号毫安发送到 `0x4C0 + ID`（固件在电流环中执行限流和斜坡）。直接 Iq 在 Motion 模式下生效，切换模式等待 ACK 并保留 Motion 增益。上位机连接时会读取设备信息与 `GET_CURRENT_CONFIG` 第 2 页的力矩指数，运控帧按该指数换算牛·米。点击「停止循环」、切换控制动作或断开连接时，上位机会先取消尚未发送的实时帧，再同步发送 0 A。
 
 「电流环」的「切换」会停止本节点循环、清空实时指令，并重新读取状态和配置。切换后回到「增益」核对当前值。手动「写入」增益只修改 RAM，「保存到 Flash」保存速度环 Kp/Ki 和位置环 Kp/Ki/Kd。内环选择在复位后恢复固件默认值。
 
@@ -58,9 +58,9 @@ Linux 和 macOS 的启动命令为 `./target/release/yfoc-host`。Ubuntu 源码�
 ![校准页显示读取节点、台架确认、四项试验，以及编码器试验完成后出现的保存并回读按钮](images/commissioning.png)
 
 1. 在「校准与辨识」页连接 CAN，填写目标 ID，点 **①「读取节点」**，查看已有标定项目。试验期间，上位机会暂停这条总线上的手动运动指令。
-2. 固定电机外壳、移除负载，确认输出轴有自由行程，再勾选 **② 台架确认框**。齿槽试验需要正反方向各约四圈**电机轴**行程。试验中可按 Esc 或点「停止」。
-3. 在 **③** 从「编码器校准」开始。每项成功后先点 **「保存并回读」**，看到设备回读一致再继续。需要机械零位时，完成编码器校准后将输出轴放在机械基准处，在「电机 → 管理」点「设零点」。
-4. 回到本页运行「电机 R/L 辨识」，得到相电阻和 d/q 轴电感，再运行「自动 PID 整定」。需要改善低速平顺性时，最后运行「齿槽转矩补偿」。点「导出参数」可将本节点的结果保存为 JSON。
+2. 固定电机外壳、移除负载，确认输出轴有自由行程且周围无干涉，再确认弹窗中的台架条件与 Flash 保存方式。单独齿槽试验需要正反方向各约四圈**电机轴**行程。试验中可按 Esc 或点「停止」。
+3. 界面提供一条一键流水线（`auto`）：电流零偏、电阻电感（Rs/Ld/Lq）、电流环、电角度与偏心、磁链、惯量与摩擦、外环、齿槽。默认先生成报告，审阅后点击 **「保存并回读」** 一次提交 173 字参数记录（也可在弹窗中勾选通过后自动保存）。需要机械零位时，完成编码器校准后将输出轴放在机械基准处，在「电机 → 管理」点「设零点」。
+4. 更换电机、编码器或减速器后必须重新标定。分步诊断保留在命令行（`encoder-auto`、`encoder-comp-auto`、`rl`、`pid`、`pid-low-speed`、`cog`、`position`、`outer`、`export`），点「导出参数」可将本节点结果保存为 JSON。详见[校准与辨识指南](../guide/commissioning.md)。
 
 ## 多轴同步
 
@@ -79,8 +79,8 @@ Linux 和 macOS 的启动命令为 `./target/release/yfoc-host`。Ubuntu 源码�
 
 ![烧录页标出了板卡和探针、固件选择框以及允许覆盖参数区选项，右侧显示进度和日志](images/firmware-flashing.png)
 
-1. 打开「烧录」页，在 **①** 核对板卡为 `YH_JM · GD32F303CCT6`，选择对应的烧录器。设备列表为空时，检查探针驱动和 USB 连接，再点刷新。
-2. 在 **②** 点「浏览」，选择为这块板构建的 ELF、HEX 或 BIN。仓库中默认原生镜像的构建产物为 `firmware/build/gd32f303/YHorizon-JM.bin`。[固件构建说明](../README.md#固件)
+1. 打开「烧录」页，在 **①** 选择目标物理板卡（`YH_JM · GD32F303CCT6` 或 `YH_JM2 · GD32F303CCT6`）及对应的烧录器。设备列表为空时，检查探针驱动和 USB 连接，再点刷新。
+2. 在 **②** 点「浏览」，选择为这块板构建的 ELF、HEX 或 BIN（镜像内嵌板卡标识，与所选板卡不符时拒绝烧录）。仓库中默认原生镜像的构建产物为 `firmware/build/YH_JM/YHorizon-JM.bin`（新型号位于对应预设目录，如 `firmware/build/YH-JM-6012/YHorizon-JM.bin`）。[固件构建说明](../README.md#固件)
 3. 在 **③** 保持「允许覆盖参数区」未勾选，以保留电机标定和整定数据。默认会「写入后校验」并「烧完复位运行」。点「开始烧录」，等待右侧日志显示「烧录完成」，再回到「电机」页重新连接、查询并核对固件版本。
 
 ## 命令行
@@ -98,9 +98,18 @@ $node = 3
 & $exe @bus --id $node --commission export --commission-output "jm1-node$node.json"
 ```
 
-Linux 使用相同选项，例如 `./target/release/yfoc-host --interface socketcan --channel can0 --id 3 --status`。用 `--listen` 可被动监听所选节点，Ctrl+C 退出。用 `--help` 可查看全部选项。
+Linux 使用相同选项，例如 `./target/release/yfoc-host --interface socketcan --channel can0 --id 3 --status`。用 `--listen` 可被动监听所选节点（先读取设备信息和力矩指数），Ctrl+C 退出。用 `--help` 可查看全部选项。
 
-已完成校准且确认处于电流内环时，`& $exe @bus --id $node --current 0 --once` 可验证一次 0 A 指令。CLI 收到所需反馈、结束直接电流操作时会尝试补发 0 A，支持 `DISABLE` 的固件还会确认关桥。需要显式切换内环时使用 `--inner-loop current`。校准试验需加 `--commission-arm`，需要写入试验结果时再加 `--commission-save`。
+已完成校准且确认处于电流内环时，`& $exe @bus --id $node --current 0 --once` 可验证一次 0 A 指令；`--current` 不会默默切换内环，需要显式加 `--inner-loop current`。CLI 在正常退出、Ctrl+C 或异常退出前都会尝试补发 0 A。校准试验需加 `--commission-arm`，需要写入试验结果时再加 `--commission-save`（`encoder-auto` / `encoder-comp-auto` 验证通过后直接保存）。
+
+```bash
+# 一键校准（通过后保存并回读 173 字参数）
+./target/release/yfoc-host --interface socketcan --channel can0 --id 1 --commission auto --commission-arm --commission-save
+
+# 独立二阶补偿辨识 / 仅保留基础校准改二阶系数
+./target/release/yfoc-host --interface socketcan --channel can0 --id 1 --commission encoder-auto --commission-arm
+./target/release/yfoc-host --interface socketcan --channel can0 --id 1 --commission encoder-comp-auto --commission-arm
+```
 
 ## 常见问题
 
