@@ -1,150 +1,104 @@
-//! Motor CAN Protocol V1.0 打包与解包。
+//! Motor CAN Protocol 打包与解包。
 //!
 //! Classic CAN，标准帧 8 字节，小端。节点号 1..=63，仲裁 ID = 基址 + 节点号。
+//! 常量来自 `protocol/yfoc_protocol.toml` 生成的 [`spec`]，与固件共用同一份规格。
 
-/// 位置 LSB，rad。
-pub const POS_LSB: f64 = 0.0001;
-/// 速度 LSB，rad/s。
-pub const VEL_LSB: f64 = 0.1;
-/// 运控 Kp LSB，输出轴 Nm/rad。
-pub const KP_LSB_MOTION: f64 = 0.01;
-/// 运控 Kd LSB，输出轴 Nm·s/rad。
-pub const KD_LSB_MOTION: f64 = 0.001;
-/// 速度环 Kp LSB。
-pub const KP_LSB_VEL: f64 = 0.001;
-/// 速度环 Ki LSB。
-pub const KI_LSB_VEL: f64 = 0.001;
-/// 位置环 Kp LSB。
-pub const KP_LSB_POS: f64 = 0.01;
-/// 位置环 Ki LSB。
-pub const KI_LSB_POS: f64 = 0.001;
-/// 位置环 Kd LSB。
-pub const KD_LSB_POS: f64 = 0.001;
-/// 运控力矩 LSB，输出轴 Nm。前馈和反馈共用。
-pub const TORQUE_LSB: f64 = 0.001;
-/// 母线电压 LSB，V。
-pub const VBUS_LSB: f64 = 0.01;
-/// 温度 LSB，°C。
-pub const TEMP_LSB: f64 = 0.1;
+mod spec;
+pub use spec::*;
 
-/// 电压内环。
-pub const INNER_LOOP_VOLTAGE: u8 = 0;
-/// 电流内环。
-pub const INNER_LOOP_CURRENT: u8 = 1;
+/// 租约取几个发送周期。
+pub const CMD_LEASE_PERIODS: f64 = 8.0;
 
-/// Motion 模式。
-pub const MODE_MOTION: u8 = 0x00;
-/// 速度模式。
-pub const MODE_VELOCITY: u8 = 0x01;
-/// 位置模式。
-pub const MODE_POSITION: u8 = 0x02;
-
-/// 管理命令：使能。本固件返回 INVALID_COMMAND。
-pub const CMD_ENABLE: u8 = 0x01;
-/** @brief 管理命令：失能。1.3 起关桥并清除保持的实时目标；节点号 0 广播时不回 ACK。 */
-pub const CMD_DISABLE: u8 = 0x02;
-/// 当前位置写零点。
-pub const CMD_SET_ZERO: u8 = 0x03;
-/// 清除故障闩锁。
-pub const CMD_CLEAR_FAULT: u8 = 0x04;
-/// 启动编码器校准。
-pub const CMD_START_CALI: u8 = 0x05;
-/// 切换外环模式。
-pub const CMD_SET_MODE: u8 = 0x06;
-/// 修改节点号，成功后电机会复位。
-pub const CMD_SET_NODE_ID: u8 = 0x07;
-/// 保存速度与位置增益到 Flash。
-pub const CMD_SAVE_USER_PARAMS: u8 = 0x08;
-/// 查询板卡、能力与固件版本。
-pub const CMD_GET_DEVICE_INFO: u8 = 0x09;
-/// 切换电压 / 电流内环。
-pub const CMD_SET_INNER_LOOP: u8 = 0x0A;
-/// 查询状态。
-pub const CMD_GET_STATUS: u8 = 0x10;
-/** @brief 请求一帧运动反馈 0x300，不回 ACK。需要能力 bit4。 */
-pub const CMD_GET_FEEDBACK: u8 = 0x11;
-/// 写一组增益，只改 RAM。
-pub const CMD_SET_GAINS: u8 = 0x20;
-/// 读一组增益。
-pub const CMD_GET_GAINS: u8 = 0x21;
-/// 读电流配置页。参数字节为页号 0 或 1。
-pub const CMD_GET_CURRENT_CONFIG: u8 = 0x22;
-/// 读实测电流。
-pub const CMD_GET_CURRENT_STATE: u8 = 0x23;
-
-/// Motion 命令基址。
-pub const CAN_MOTION: u32 = 0x100;
-/// 速度命令基址。
-pub const CAN_VEL: u32 = 0x140;
-/// 增益命令与应答基址。
-pub const CAN_GAINS: u32 = 0x180;
-/// 位置命令基址。
-pub const CAN_POS: u32 = 0x1C0;
-/// 管理命令基址。
-pub const CAN_MGMT: u32 = 0x200;
-/// 命令 ACK 基址。
-pub const CAN_ACK: u32 = 0x280;
-/// 运动反馈基址。
-pub const CAN_FB: u32 = 0x300;
-/// 状态应答基址。
-pub const CAN_STATUS: u32 = 0x380;
-/// 校准上报基址。
-pub const CAN_CALI: u32 = 0x3C0;
-/// 电流实测应答基址。
-pub const CAN_CURRENT: u32 = 0x400;
-/// 电流配置应答基址。
-pub const CAN_CURRENT_CONFIG: u32 = 0x440;
-/** @brief 广播管理帧 ID（节点号 0），只接受 DISABLE。 */
-pub const CAN_BROADCAST: u32 = CAN_MGMT;
-
-/// 能力：第二编码器。
-pub const CAP_ENCODER2: u8 = 0x01;
-/// 能力：电流采样硬件。
-pub const CAP_CURRENT: u8 = 0x02;
-/// 能力：工厂固件。
-pub const CAP_FACTORY: u8 = 0x04;
-/// 能力：电流协议（bit3）。未置位时不能把 pu 解释成安培。
-pub const CAP_CURRENT_LOOP: u8 = 0x08;
-/** @brief 能力 bit4：DISABLE、广播停止、GET_FEEDBACK 与故障主动上报。 */
-pub const CAP_CONTROL_EXT: u8 = 0x10;
-/**
- * @brief 能力 bit5：状态帧 Byte7 的 bit4 是本固件的多圈位置未建立警告
- *        （原协议该位叫 POSITION_LIMIT_WARNING）。未置位时不把 bit4 当作 ABS。
- */
-pub const CAP_POSITION_WARN: u8 = 0x20;
-/** @brief 能力 bit6：上电探测到 NTC，状态帧温度字段有效。 */
-pub const CAP_TEMP_SENSOR: u8 = 0x40;
-
-/** @brief 警告 bit0：板温达到阈值。与原协议 MOTOR_TEMPERATURE_WARNING 同位。 */
-pub const WARN_TEMP: u8 = 0x01;
-/**
- * @brief 警告 bit4：双编码器板上电定圈失败，位置只在零点所在的那一圈内有效。
- *        需能力 bit5；原协议该位叫 POSITION_LIMIT_WARNING。
- */
-pub const WARN_ABS_UNKNOWN: u8 = 0x10;
+/// 已定义的全部警告位。状态帧 Byte7 其余位不是警告。
+pub const WARN_DEFINED: u8 = WARN_TEMP | WARN_BUS_VOLTAGE | WARN_CURRENT_LIMIT | WARN_ABS_UNKNOWN;
 
 /// 直接电流指令的软件上限，A。实际限幅还要和设备 `i_limit` 取较小值。
 pub const HOST_CURRENT_CAP_A: f64 = 20.0;
 
-const FAULT_BITS: &[(u8, &str)] = &[
-    (0, "OVER_TEMPERATURE"),
-    (1, "OVER_CURRENT"),
-    (2, "OVER_VOLTAGE"),
-    (3, "UNDER_VOLTAGE"),
-    (4, "ENCODER_FAULT"),
-    (5, "STALL_OVERLOAD"),
-    (6, "DRIVER_FAULT"),
-    (8, "POSITION_ERROR"),
-    (9, "MOTOR_PHASE_FAULT"),
-    (10, "CALIBRATION_FAULT"),
-    (11, "CURRENT_SAMPLE_FAULT"),
+/// 力矩指数的合理上限。超过它说明配置页损坏。
+const TORQUE_EXP_MAX: u8 = 3;
+
+const FAULT_BITS: &[(u16, &str)] = &[
+    (FAULT_OVER_TEMP, "OVER_TEMPERATURE"),
+    (FAULT_OVER_CURRENT, "OVER_CURRENT"),
+    (FAULT_OVER_VOLTAGE, "OVER_VOLTAGE"),
+    (FAULT_UNDER_VOLTAGE, "UNDER_VOLTAGE"),
+    (FAULT_ENCODER, "ENCODER_FAULT"),
+    (FAULT_STALL_OVERLOAD, "STALL_OVERLOAD"),
+    (FAULT_DRIVER, "DRIVER_FAULT"),
+    (FAULT_CMD_TIMEOUT, "COMMAND_TIMEOUT"),
+    (FAULT_POSITION_ERROR, "POSITION_ERROR"),
+    (FAULT_MOTOR_PHASE, "MOTOR_PHASE_FAULT"),
+    (FAULT_CURRENT_SENSE, "CURRENT_SAMPLE_FAULT"),
 ];
+
+/**
+ * @brief 运控力矩、运控 Kp/Kd 的实际 LSB 倍率 10^e。
+ *
+ * e 由电流配置页 2 的 Byte7 给出，随板卡满量程力矩而定。三个量共用同一倍率，
+ * 因此 Motion 前馈、反馈力矩和运控增益必须用同一个 `TorqueScale` 编解码。
+ */
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TorqueScale {
+    exponent: u8,
+}
+
+impl TorqueScale {
+    /// 由配置页上的指数构造。超出范围说明配置页损坏。
+    pub fn from_exponent(exponent: u8) -> Result<Self, String> {
+        if exponent > TORQUE_EXP_MAX {
+            return Err(format!("设备返回的力矩指数 {exponent} 无效"));
+        }
+        Ok(Self { exponent })
+    }
+
+    /// 十进制指数。
+    pub fn exponent(self) -> u8 {
+        self.exponent
+    }
+
+    fn factor(self) -> f64 {
+        10f64.powi(i32::from(self.exponent))
+    }
+
+    /// 力矩 LSB，输出轴 Nm。
+    pub fn torque_lsb(self) -> f64 {
+        TORQUE_LSB * self.factor()
+    }
+
+    /// 运控 Kp LSB，输出轴 Nm/rad。
+    pub fn kp_lsb(self) -> f64 {
+        KP_LSB_MOTION * self.factor()
+    }
+
+    /// 运控 Kd LSB，输出轴 Nm·s/rad。
+    pub fn kd_lsb(self) -> f64 {
+        KD_LSB_MOTION * self.factor()
+    }
+
+    /// 线上可表示的最大力矩，Nm。
+    pub fn torque_max(self) -> f64 {
+        I16_MAX * self.torque_lsb()
+    }
+
+    /// 线上可表示的最大运控 Kp。
+    pub fn kp_max(self) -> f64 {
+        U16_MAX * self.kp_lsb()
+    }
+
+    /// 线上可表示的最大运控 Kd。
+    pub fn kd_max(self) -> f64 {
+        U16_MAX * self.kd_lsb()
+    }
+}
 
 /// 一个节点的标准帧 ID。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ids {
     /// Motion `0x100 + id`。
     pub motion: u32,
+    /// Direct Iq `0x4C0 + id`。
+    pub iq_cmd: u32,
     /// Velocity `0x140 + id`。
     pub vel: u32,
     /// Gains `0x180 + id`。
@@ -159,12 +113,12 @@ pub struct Ids {
     pub fb: u32,
     /// Status `0x380 + id`。
     pub status: u32,
-    /// Calibration `0x3C0 + id`。
-    pub cali: u32,
     /// Current state `0x400 + id`。
     pub current: u32,
     /// Current config `0x440 + id`。
     pub current_config: u32,
+    /// Drive diagnostic `0x580 + id`。
+    pub drive_diag: u32,
 }
 
 /// 把节点号夹到 1..=63 并生成各帧 ID。
@@ -172,6 +126,7 @@ pub fn ids(node_id: u8) -> Ids {
     let nid = node_id.clamp(1, 63) as u32;
     Ids {
         motion: CAN_MOTION + nid,
+        iq_cmd: CAN_IQ_CMD + nid,
         vel: CAN_VEL + nid,
         gains: CAN_GAINS + nid,
         pos: CAN_POS + nid,
@@ -179,9 +134,9 @@ pub fn ids(node_id: u8) -> Ids {
         ack: CAN_ACK + nid,
         fb: CAN_FB + nid,
         status: CAN_STATUS + nid,
-        cali: CAN_CALI + nid,
         current: CAN_CURRENT + nid,
         current_config: CAN_CURRENT_CONFIG + nid,
+        drive_diag: CAN_DRIVE_DIAG + nid,
     }
 }
 
@@ -198,10 +153,10 @@ pub fn node_of(arbitration_id: u32) -> Option<u8> {
     }
 }
 
-/// 主机发出的实时控制帧（Motion / Velocity / Position）。
+/// 主机发出的实时控制帧（Motion / Velocity / Position / Direct Iq）。
 pub fn is_realtime(arbitration_id: u32) -> bool {
     let base = arbitration_id & !0x3F;
-    matches!(base, CAN_MOTION | CAN_VEL | CAN_POS)
+    matches!(base, CAN_MOTION | CAN_VEL | CAN_POS | CAN_IQ_CMD)
 }
 
 /// 电机上行帧种类。
@@ -215,8 +170,6 @@ pub enum RxKind {
     Feedback,
     /// `0x380` 状态。
     Status,
-    /// `0x3C0` 校准上报。
-    Calibration,
     /// `0x400` 电流实测。
     Current,
     /// `0x440` 电流配置。
@@ -230,7 +183,6 @@ pub fn rx_kind(arbitration_id: u32) -> Option<RxKind> {
         CAN_ACK => Some(RxKind::Ack),
         CAN_FB => Some(RxKind::Feedback),
         CAN_STATUS => Some(RxKind::Status),
-        CAN_CALI => Some(RxKind::Calibration),
         CAN_CURRENT => Some(RxKind::Current),
         CAN_CURRENT_CONFIG => Some(RxKind::CurrentConfig),
         _ => None,
@@ -250,11 +202,11 @@ pub fn mode_name(mode: u8) -> String {
 /// 设备状态名称。
 pub fn state_name(state: u8) -> String {
     match state {
-        0x00 => "DISABLED".into(),
-        0x01 => "READY".into(),
-        0x02 => "RUNNING".into(),
-        0x03 => "FAULT".into(),
-        0x04 => "CALIBRATING".into(),
+        STATE_DISABLED => "DISABLED".into(),
+        STATE_READY => "READY".into(),
+        STATE_RUNNING => "RUNNING".into(),
+        STATE_FAULT => "FAULT".into(),
+        STATE_CALIBRATING => "CALIBRATING".into(),
         other => format!("0x{other:02X}"),
     }
 }
@@ -262,13 +214,13 @@ pub fn state_name(state: u8) -> String {
 /// ACK 结果名称。
 pub fn result_name(result: u8) -> String {
     match result {
-        0x00 => "OK".into(),
-        0x01 => "INVALID_COMMAND".into(),
-        0x02 => "INVALID_STATE".into(),
-        0x03 => "PARAMETER_OUT_OF_RANGE".into(),
-        0x04 => "FAULT_ACTIVE".into(),
-        0x05 => "BUSY".into(),
-        0x06 => "INTERNAL_ERROR".into(),
+        RES_OK => "OK".into(),
+        RES_INVALID_COMMAND => "INVALID_COMMAND".into(),
+        RES_INVALID_STATE => "INVALID_STATE".into(),
+        RES_OUT_OF_RANGE => "PARAMETER_OUT_OF_RANGE".into(),
+        RES_FAULT_ACTIVE => "FAULT_ACTIVE".into(),
+        RES_BUSY => "BUSY".into(),
+        RES_INTERNAL_ERROR => "INTERNAL_ERROR".into(),
         other => format!("0x{other:02X}"),
     }
 }
@@ -276,69 +228,67 @@ pub fn result_name(result: u8) -> String {
 /// 管理命令名称。
 pub fn cmd_name(cmd: u8) -> String {
     match cmd {
-        CMD_ENABLE => "ENABLE".into(),
         CMD_DISABLE => "DISABLE".into(),
         CMD_SET_ZERO => "SET_ZERO".into(),
         CMD_CLEAR_FAULT => "CLEAR_FAULT".into(),
-        CMD_START_CALI => "START_CALI".into(),
         CMD_SET_MODE => "SET_CONTROL_MODE".into(),
         CMD_SET_NODE_ID => "SET_NODE_ID".into(),
         CMD_SAVE_USER_PARAMS => "SAVE_USER_PARAMS".into(),
         CMD_GET_DEVICE_INFO => "GET_DEVICE_INFO".into(),
         CMD_SET_INNER_LOOP => "SET_INNER_LOOP".into(),
+        CMD_SET_CMD_TIMEOUT => "SET_CMD_TIMEOUT".into(),
         CMD_GET_STATUS => "GET_STATUS".into(),
         CMD_GET_FEEDBACK => "GET_FEEDBACK".into(),
         CMD_SET_GAINS => "SET_GAINS".into(),
         CMD_GET_GAINS => "GET_GAINS".into(),
         CMD_GET_CURRENT_CONFIG => "GET_CURRENT_CONFIG".into(),
         CMD_GET_CURRENT_STATE => "GET_CURRENT_STATE".into(),
+        CMD_GET_DRIVE_DIAG => "GET_DRIVE_DIAG".into(),
         other => format!("0x{other:02X}"),
     }
 }
 
-/// 内环名称。`None` 表示旧固件，不能从状态字节推断。
-pub fn inner_loop_name(inner: Option<u8>) -> &'static str {
+/// 内环名称。
+pub fn inner_loop_name(inner: u8) -> &'static str {
     match inner {
-        Some(INNER_LOOP_VOLTAGE) => "VOLTAGE",
-        Some(INNER_LOOP_CURRENT) => "CURRENT",
-        Some(_) => "UNKNOWN",
-        None => "UNKNOWN",
+        INNER_LOOP_VOLTAGE => "VOLTAGE",
+        INNER_LOOP_CURRENT => "CURRENT",
+        _ => "UNKNOWN",
     }
 }
 
 /// 板卡号名称。
 pub fn board_name(board_id: u8) -> String {
     match board_id {
-        1 => "YH_JM".into(),
+        BOARD_YH_JM => "YH_JM".into(),
+        BOARD_YH_JM2 => "YH_JM2".into(),
+        BOARD_YH_ESC_G4 => "YH_ESC_G4".into(),
         other => format!("board {other}"),
     }
 }
 
-/// 故障位名称。无故障返回 `NONE`，有未知位时返回十六进制。
+/// 故障位名称。无故障返回 `NONE`，有未知位时以十六进制附在后面。
 pub fn fault_name(fault: u16) -> String {
     if fault == 0 {
         return "NONE".into();
     }
-    let names: Vec<&str> = FAULT_BITS
+    let mut names: Vec<String> = FAULT_BITS
         .iter()
-        .filter(|(bit, _)| (fault >> bit) & 1 == 1)
-        .map(|(_, name)| *name)
+        .filter(|(bit, _)| fault & bit != 0)
+        .map(|(_, name)| (*name).to_string())
         .collect();
-    if names.is_empty() {
-        format!("0x{fault:04X}")
-    } else {
-        names.join(",")
+    let known = FAULT_BITS.iter().fold(0u16, |acc, (bit, _)| acc | bit);
+    if fault & !known != 0 {
+        names.push(format!("0x{:04X}", fault & !known));
     }
+    names.join(",")
 }
 
 /**
- * @brief 警告位名称。
- *
- * bit0 按原协议解释为温度警告；bit4 在已确认能力 bit5 时解释为多圈位置未建立，
- * 调用方应先按能力屏蔽不该解释的位。无警告返回 `NONE`，其余位以十六进制附在后面。
+ * @brief 警告位名称。只解释 `WARN_DEFINED` 内的位，无警告返回 `NONE`。
  */
 pub fn warn_name(warn: u8) -> String {
-    let warn = warn & 0x1F;
+    let warn = warn & WARN_DEFINED;
     if warn == 0 {
         return "NONE".into();
     }
@@ -346,12 +296,14 @@ pub fn warn_name(warn: u8) -> String {
     if warn & WARN_TEMP != 0 {
         names.push("MOTOR_TEMPERATURE_WARNING".into());
     }
+    if warn & WARN_BUS_VOLTAGE != 0 {
+        names.push("BUS_VOLTAGE_WARNING".into());
+    }
+    if warn & WARN_CURRENT_LIMIT != 0 {
+        names.push("CURRENT_LIMIT_ACTIVE".into());
+    }
     if warn & WARN_ABS_UNKNOWN != 0 {
         names.push("ABS_POSITION_UNKNOWN".into());
-    }
-    let other = warn & !(WARN_TEMP | WARN_ABS_UNKNOWN);
-    if other != 0 {
-        names.push(format!("0x{other:02X}"));
     }
     names.join(",")
 }
@@ -368,12 +320,12 @@ fn round_i64(v: f64) -> i64 {
     v.round() as i64
 }
 
-/// Motion 命令：位置 int32、速度 int16、输出轴力矩 int16（0.001 Nm）。
-pub fn pack_motion(pos: f64, vel: f64, torque_nm: f64) -> [u8; 8] {
+/// Motion 命令：位置 int32、速度 int16、输出轴力矩 int16（`scale.torque_lsb()`）。
+pub fn pack_motion(pos: f64, vel: f64, torque_nm: f64, scale: TorqueScale) -> [u8; 8] {
     let pos_raw = round_i64(pos / POS_LSB).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
     let vel_raw = clamp_i16(round_i64(vel / VEL_LSB));
-    let torque_nm = torque_nm.clamp(-32767.0 * TORQUE_LSB, 32767.0 * TORQUE_LSB);
-    let ff_raw = clamp_i16(round_i64(torque_nm / TORQUE_LSB));
+    let torque_nm = torque_nm.clamp(-scale.torque_max(), scale.torque_max());
+    let ff_raw = clamp_i16(round_i64(torque_nm / scale.torque_lsb()));
     let mut data = [0u8; 8];
     data[0..4].copy_from_slice(&pos_raw.to_le_bytes());
     data[4..6].copy_from_slice(&vel_raw.to_le_bytes());
@@ -399,31 +351,32 @@ pub fn pack_position(pos: f64, max_vel: f64) -> [u8; 8] {
     data
 }
 
+/// 各模式增益的 LSB：(Kp, Ki, Kd)。Motion 的 Ki、速度模式的 Kd 不使用。
+fn gain_lsbs(mode: u8, scale: TorqueScale) -> (f64, f64, f64) {
+    match mode {
+        MODE_MOTION => (scale.kp_lsb(), 0.0, scale.kd_lsb()),
+        MODE_VELOCITY => (KP_LSB_VEL, KI_LSB_VEL, 0.0),
+        _ => (KP_LSB_POS, KI_LSB_POS, KD_LSB_POS),
+    }
+}
+
+fn encode_gain(value: f64, lsb: f64) -> u16 {
+    if lsb > 0.0 {
+        clamp_u16(round_i64(value / lsb))
+    } else {
+        0
+    }
+}
+
 /// 增益帧。Motion 强制 Ki=0，速度模式强制 Kd=0。
-pub fn pack_gains(mode: u8, seq: u8, kp: f64, ki: f64, kd: f64) -> [u8; 8] {
-    let (kp_raw, ki_raw, kd_raw) = match mode {
-        MODE_MOTION => (
-            clamp_u16(round_i64(kp / KP_LSB_MOTION)),
-            0,
-            clamp_u16(round_i64(kd / KD_LSB_MOTION)),
-        ),
-        MODE_VELOCITY => (
-            clamp_u16(round_i64(kp / KP_LSB_VEL)),
-            clamp_u16(round_i64(ki / KI_LSB_VEL)),
-            0,
-        ),
-        _ => (
-            clamp_u16(round_i64(kp / KP_LSB_POS)),
-            clamp_u16(round_i64(ki / KI_LSB_POS)),
-            clamp_u16(round_i64(kd / KD_LSB_POS)),
-        ),
-    };
+pub fn pack_gains(mode: u8, seq: u8, kp: f64, ki: f64, kd: f64, scale: TorqueScale) -> [u8; 8] {
+    let (kp_lsb, ki_lsb, kd_lsb) = gain_lsbs(mode, scale);
     let mut data = [0u8; 8];
     data[0] = mode;
     data[1] = seq;
-    data[2..4].copy_from_slice(&kp_raw.to_le_bytes());
-    data[4..6].copy_from_slice(&ki_raw.to_le_bytes());
-    data[6..8].copy_from_slice(&kd_raw.to_le_bytes());
+    data[2..4].copy_from_slice(&encode_gain(kp, kp_lsb).to_le_bytes());
+    data[4..6].copy_from_slice(&encode_gain(ki, ki_lsb).to_le_bytes());
+    data[6..8].copy_from_slice(&encode_gain(kd, kd_lsb).to_le_bytes());
     data
 }
 
@@ -445,36 +398,16 @@ pub struct Gains {
 }
 
 /// 解析 8 字节增益帧。
-pub fn unpack_gains(data: &[u8; 8]) -> Gains {
+pub fn unpack_gains(data: &[u8; 8], scale: TorqueScale) -> Gains {
     let mode = data[0];
-    let seq = data[1];
-    let kp_raw = u16::from_le_bytes([data[2], data[3]]);
-    let ki_raw = u16::from_le_bytes([data[4], data[5]]);
-    let kd_raw = u16::from_le_bytes([data[6], data[7]]);
-    let (kp, ki, kd) = match mode {
-        MODE_MOTION => (
-            kp_raw as f64 * KP_LSB_MOTION,
-            0.0,
-            kd_raw as f64 * KD_LSB_MOTION,
-        ),
-        MODE_VELOCITY => (
-            kp_raw as f64 * KP_LSB_VEL,
-            ki_raw as f64 * KI_LSB_VEL,
-            0.0,
-        ),
-        _ => (
-            kp_raw as f64 * KP_LSB_POS,
-            ki_raw as f64 * KI_LSB_POS,
-            kd_raw as f64 * KD_LSB_POS,
-        ),
-    };
+    let (kp_lsb, ki_lsb, kd_lsb) = gain_lsbs(mode, scale);
     Gains {
         mode,
         mode_name: mode_name(mode),
-        seq,
-        kp,
-        ki,
-        kd,
+        seq: data[1],
+        kp: f64::from(u16::from_le_bytes([data[2], data[3]])) * kp_lsb,
+        ki: f64::from(u16::from_le_bytes([data[4], data[5]])) * ki_lsb,
+        kd: f64::from(u16::from_le_bytes([data[6], data[7]])) * kd_lsb,
     }
 }
 
@@ -485,6 +418,32 @@ pub fn pack_mgmt(cmd: u8, seq: u8, arg: u8) -> [u8; 8] {
     data[1] = seq;
     data[2] = arg;
     data
+}
+
+/// `SET_CMD_TIMEOUT` 帧。
+pub fn pack_cmd_timeout(seq: u8, ms: u16) -> [u8; 8] {
+    let mut data = [0u8; 8];
+    data[0] = CMD_SET_CMD_TIMEOUT;
+    data[1] = seq;
+    data[2..4].copy_from_slice(&ms.to_le_bytes());
+    data
+}
+
+/**
+ * @brief 按实时帧发送频率给出租约：[`CMD_LEASE_PERIODS`] 个周期，不低于下限。
+ *
+ * 频率过低、租约超过上限时返回错误，调用方应提高发送频率。
+ */
+pub fn lease_ms_for_rate(rate_hz: f64) -> Result<u16, String> {
+    if !(rate_hz.is_finite() && rate_hz > 0.0) {
+        return Err("发送频率无效".into());
+    }
+    let ms = (CMD_LEASE_PERIODS * 1000.0 / rate_hz).ceil();
+    if ms > f64::from(CMD_LEASE_MS_MAX) {
+        let min_hz = CMD_LEASE_PERIODS * 1000.0 / f64::from(CMD_LEASE_MS_MAX);
+        return Err(format!("实时帧频率须不低于 {min_hz} Hz"));
+    }
+    Ok((ms as u16).max(CMD_LEASE_MS_MIN))
 }
 
 /// 运动反馈。`torque` 是运控指令换算的输出轴力矩，不是实测转矩。
@@ -498,16 +457,21 @@ pub struct Feedback {
     pub torque: f64,
 }
 
-/// 解析运动反馈。
-pub fn unpack_feedback(data: &[u8; 8]) -> Feedback {
+/**
+ * @brief 解析运动反馈中与力矩倍率无关的位置和速度。
+ * @return (位置 rad, 速度 rad/s)
+ */
+pub fn unpack_feedback_motion(data: &[u8; 8]) -> (f64, f64) {
     let pos_raw = i32::from_le_bytes([data[0], data[1], data[2], data[3]]);
     let vel_raw = i16::from_le_bytes([data[4], data[5]]);
+    (f64::from(pos_raw) * POS_LSB, f64::from(vel_raw) * VEL_LSB)
+}
+
+/// 解析运动反馈。
+pub fn unpack_feedback(data: &[u8; 8], scale: TorqueScale) -> Feedback {
+    let (pos, vel) = unpack_feedback_motion(data);
     let torque_raw = i16::from_le_bytes([data[6], data[7]]);
-    Feedback {
-        pos: pos_raw as f64 * POS_LSB,
-        vel: vel_raw as f64 * VEL_LSB,
-        torque: torque_raw as f64 * TORQUE_LSB,
-    }
+    Feedback { pos, vel, torque: f64::from(torque_raw) * scale.torque_lsb() }
 }
 
 /// 命令 ACK。
@@ -555,7 +519,7 @@ pub fn unpack_ack(data: &[u8; 8]) -> Ack {
     }
 }
 
-/// `GET_DEVICE_INFO` 成功应答。
+/// `GET_DEVICE_INFO` 基本页的成功应答。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceInfo {
     /// 序号。
@@ -574,21 +538,19 @@ pub struct DeviceInfo {
     pub current: bool,
     /// 工厂固件。
     pub factory: bool,
-    /// 电流协议 bit3。
+    /// 电流内环可用。
     pub current_loop: bool,
-    /** @brief 运控扩展 bit4。 */
-    pub control_ext: bool,
-    /** @brief 位置警告 bit5：Byte7 bit4 按 ABS_POSITION_UNKNOWN 解释。 */
-    pub position_warn: bool,
-    /** @brief 温度传感器 bit6：状态帧温度字段有效。 */
+    /// 上电探测到 NTC，状态帧温度字段有效。
     pub temp_sensor: bool,
+    /// 支持试验与整定接口。
+    pub commission: bool,
     /// 固件主版本。
     pub fw_major: u8,
     /// 固件次版本。
     pub fw_minor: u8,
 }
 
-/// 解析设备信息。调用方应先确认这是成功的 `GET_DEVICE_INFO` ACK。
+/// 解析设备信息基本页。调用方应先确认这是成功的 `GET_DEVICE_INFO` ACK。
 pub fn unpack_device_info(data: &[u8; 8]) -> DeviceInfo {
     let board_id = data[4];
     let caps = data[5];
@@ -602,15 +564,27 @@ pub fn unpack_device_info(data: &[u8; 8]) -> DeviceInfo {
         current: caps & CAP_CURRENT != 0,
         factory: caps & CAP_FACTORY != 0,
         current_loop: caps & CAP_CURRENT_LOOP != 0,
-        control_ext: caps & CAP_CONTROL_EXT != 0,
-        position_warn: caps & CAP_POSITION_WARN != 0,
         temp_sensor: caps & CAP_TEMP_SENSOR != 0,
+        commission: caps & CAP_COMMISSION != 0,
         fw_major: data[6],
         fw_minor: data[7],
     }
 }
 
-/// 状态应答。`inner_loop` 仅在已确认电流协议时有效。
+/// `GET_DEVICE_INFO` 扩展页：可选功能。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExtCaps {
+    /// 多轴同步运动。
+    pub sync: bool,
+}
+
+/// 解析设备信息扩展页。调用方应先确认这是成功的 `GET_DEVICE_INFO` ACK。
+pub fn unpack_ext_caps(data: &[u8; 8]) -> ExtCaps {
+    let bits = u32::from(data[4]);
+    ExtCaps { sync: bits & XCAP_SYNC != 0 }
+}
+
+/// 状态应答。
 #[derive(Clone, Debug, PartialEq)]
 pub struct Status {
     /// 状态字节。
@@ -623,50 +597,44 @@ pub struct Status {
     pub fault_name: String,
     /// 母线电压，V。
     pub vbus: f64,
-    /// 温度，°C。无 NTC 或能力 bit6 未置位时为 0。
+    /// 温度，°C。无 NTC 时为 0。
     pub temp: f64,
     /// 外环模式。
     pub mode: u8,
     /// 模式名称。
     pub mode_name: String,
-    /// 内环。旧固件为 `None`。
-    pub inner_loop: Option<u8>,
+    /// 内环。
+    pub inner_loop: u8,
     /// 内环名称。
     pub inner_loop_name: String,
-    /// 警告位，Byte7 低 5 位。
+    /// 警告位，Byte7 中 `WARN_DEFINED` 部分。
     pub warn: u8,
 }
 
-/// 解析状态。`supports_current == false` 时不解释 Byte7 bit7。
-pub fn unpack_status(data: &[u8; 8], supports_current: bool) -> Status {
+/// 解析状态。
+pub fn unpack_status(data: &[u8; 8]) -> Status {
     let state = data[0];
     let fault = u16::from_le_bytes([data[1], data[2]]);
-    let vbus = u16::from_le_bytes([data[3], data[4]]) as f64 * VBUS_LSB;
-    let temp = i16::from_le_bytes([data[5], data[6]]) as f64 * TEMP_LSB;
     let byte7 = data[7];
-    let mode = (byte7 >> 5) & 0x03;
-    let inner = if supports_current {
-        Some((byte7 >> 7) & 1)
-    } else {
-        None
-    };
+    let mode = (byte7 >> STATUS_MODE_SHIFT) & STATUS_MODE_MASK;
+    let inner = (byte7 >> STATUS_INNER_SHIFT) & 1;
     Status {
         state,
         state_name: state_name(state),
         fault,
         fault_name: fault_name(fault),
-        vbus,
-        temp,
+        vbus: f64::from(u16::from_le_bytes([data[3], data[4]])) * VBUS_LSB,
+        temp: f64::from(i16::from_le_bytes([data[5], data[6]])) * TEMP_LSB,
         mode,
         mode_name: mode_name(mode),
         inner_loop: inner,
         inner_loop_name: inner_loop_name(inner).into(),
-        warn: byte7 & 0x1F,
+        warn: byte7 & WARN_DEFINED,
     }
 }
 
-/// 一页电流配置。页 0 是限幅与带宽，页 1 是 PI，页 2 是转矩常数和减速比。
-#[derive(Clone, Debug, PartialEq)]
+/// 一页电流配置。页 0 是限幅与带宽，页 1 是 PI，页 2 是转矩常数、减速比与力矩指数。
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct CurrentConfigPage {
     /// 页号。
     pub page: u8,
@@ -680,7 +648,7 @@ pub struct CurrentConfigPage {
     pub bandwidth_hz: Option<u16>,
     /// Kp，V/A。仅页 1。
     pub kp: Option<f64>,
-    /// Ki，V/(A·s)，原始整数。仅页 1。
+    /// Ki，V/(A·s)。仅页 1。
     pub ki: Option<f64>,
     /// 电流环频率，Hz。仅页 1。
     pub loop_hz: Option<u16>,
@@ -688,51 +656,39 @@ pub struct CurrentConfigPage {
     pub kt: Option<f64>,
     /// 减速比。仅页 2。
     pub gear: Option<f64>,
+    /// 页 2 Byte6 bit0，支持独立的 Iq 指令。
+    pub direct_iq: Option<bool>,
+    /// 页 2 Byte7，运控力矩与增益的十进制指数。
+    pub torque_exp: Option<u8>,
 }
 
 /// 解析电流配置页。未知页返回错误。
 pub fn unpack_current_config(data: &[u8; 8]) -> Result<CurrentConfigPage, String> {
     let page = data[0];
     let seq = data[1];
-    let a = u16::from_le_bytes([data[2], data[3]]);
-    let b = u16::from_le_bytes([data[4], data[5]]);
+    let a = f64::from(u16::from_le_bytes([data[2], data[3]]));
+    let b = f64::from(u16::from_le_bytes([data[4], data[5]]));
     let c = u16::from_le_bytes([data[6], data[7]]);
+    let base = CurrentConfigPage { page, seq, ..CurrentConfigPage::default() };
     match page {
         0 => Ok(CurrentConfigPage {
-            page,
-            seq,
-            i_limit: Some(a as f64 * 0.001),
-            v_limit: Some(b as f64 * 0.0001),
+            i_limit: Some(a * CURRENT_LSB),
+            v_limit: Some(b * VOLT_PU_LSB),
             bandwidth_hz: Some(c),
-            kp: None,
-            ki: None,
-            loop_hz: None,
-            kt: None,
-            gear: None,
+            ..base
         }),
         1 => Ok(CurrentConfigPage {
-            page,
-            seq,
-            i_limit: None,
-            v_limit: None,
-            bandwidth_hz: None,
-            kp: Some(a as f64 * 0.001),
-            ki: Some(b as f64),
+            kp: Some(a * CUR_KP_LSB),
+            ki: Some(b * CUR_KI_LSB),
             loop_hz: Some(c),
-            kt: None,
-            gear: None,
+            ..base
         }),
         2 => Ok(CurrentConfigPage {
-            page,
-            seq,
-            i_limit: None,
-            v_limit: None,
-            bandwidth_hz: None,
-            kp: None,
-            ki: None,
-            loop_hz: None,
-            kt: Some(a as f64 * 0.001),
-            gear: Some(b as f64 * 0.01),
+            kt: Some(a * KT_LSB),
+            gear: Some(b * GEAR_LSB),
+            direct_iq: Some(data[6] & 1 != 0),
+            torque_exp: Some(data[CURRENT_CONFIG_TORQUE_EXP_BYTE]),
+            ..base
         }),
         other => Err(format!("Unknown current configuration page {other}")),
     }
@@ -751,17 +707,38 @@ pub struct CurrentState {
     pub vq: f64,
 }
 
+/// 驱动诊断：主编码器与电压输出的最近值。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DriveDiag {
+    /// 主编码器最近一次有效的原始读数。
+    pub encoder_raw: u16,
+    /// 最近的 Vd 输出指令，pu。
+    pub vd: f64,
+    /// 最近的 Vq 输出指令，pu。
+    pub vq: f64,
+    /// 上电以来 PWM 节拍里主编码器读数无效的次数，满 65536 回绕。
+    pub encoder_rejected: u16,
+}
+
+/// 解析驱动诊断帧。
+pub fn unpack_drive_diag(data: &[u8; 8]) -> DriveDiag {
+    let half = |i: usize| [data[i], data[i + 1]];
+    DriveDiag {
+        encoder_raw: u16::from_le_bytes(half(0)),
+        vd: f64::from(i16::from_le_bytes(half(2))) * VOLT_PU_LSB,
+        vq: f64::from(i16::from_le_bytes(half(4))) * VOLT_PU_LSB,
+        encoder_rejected: u16::from_le_bytes(half(6)),
+    }
+}
+
 /// 解析电流实测帧。
 pub fn unpack_current_state(data: &[u8; 8]) -> CurrentState {
-    let id_raw = i16::from_le_bytes([data[0], data[1]]);
-    let iq_raw = i16::from_le_bytes([data[2], data[3]]);
-    let ref_raw = i16::from_le_bytes([data[4], data[5]]);
-    let vq_raw = i16::from_le_bytes([data[6], data[7]]);
+    let word = |i: usize| f64::from(i16::from_le_bytes([data[i], data[i + 1]]));
     CurrentState {
-        id: id_raw as f64 * 0.001,
-        iq: iq_raw as f64 * 0.001,
-        iq_ref: ref_raw as f64 * 0.001,
-        vq: vq_raw as f64 * 0.0001,
+        id: word(0) * CURRENT_LSB,
+        iq: word(2) * CURRENT_LSB,
+        iq_ref: word(4) * CURRENT_LSB,
+        vq: word(6) * VOLT_PU_LSB,
     }
 }
 
@@ -784,40 +761,40 @@ pub struct CurrentConfig {
     pub kt: Option<f64>,
     /// 减速比。
     pub gear: Option<f64>,
+    /// 页 2 Byte6 bit0，支持独立的 Iq 指令。
+    pub direct_iq: Option<bool>,
+    /// 页 2 Byte7，运控力矩与增益的十进制指数。
+    pub torque_exp: Option<u8>,
 }
 
 impl CurrentConfig {
     /// 合并一页配置。
     pub fn apply_page(&mut self, page: &CurrentConfigPage) {
-        if let Some(v) = page.i_limit {
-            self.i_limit = Some(v);
+        fn take<T: Copy>(dst: &mut Option<T>, src: Option<T>) {
+            if src.is_some() {
+                *dst = src;
+            }
         }
-        if let Some(v) = page.v_limit {
-            self.v_limit = Some(v);
-        }
-        if let Some(v) = page.bandwidth_hz {
-            self.bandwidth_hz = Some(v);
-        }
-        if let Some(v) = page.kp {
-            self.kp = Some(v);
-        }
-        if let Some(v) = page.ki {
-            self.ki = Some(v);
-        }
-        if let Some(v) = page.loop_hz {
-            self.loop_hz = Some(v);
-        }
-        if let Some(v) = page.kt {
-            self.kt = Some(v);
-        }
-        if let Some(v) = page.gear {
-            self.gear = Some(v);
-        }
+        take(&mut self.i_limit, page.i_limit);
+        take(&mut self.v_limit, page.v_limit);
+        take(&mut self.bandwidth_hz, page.bandwidth_hz);
+        take(&mut self.kp, page.kp);
+        take(&mut self.ki, page.ki);
+        take(&mut self.loop_hz, page.loop_hz);
+        take(&mut self.kt, page.kt);
+        take(&mut self.gear, page.gear);
+        take(&mut self.direct_iq, page.direct_iq);
+        take(&mut self.torque_exp, page.torque_exp);
     }
 
-    /// 两页是否都到了，可以计算 A/pu。
+    /// 页 0 是否到了，可以计算 A/pu。
     pub fn has_scale(&self) -> bool {
         self.i_limit.is_some() && self.v_limit.is_some()
+    }
+
+    /// 运控力矩与增益的编码倍率。页 2 未读时返回错误。
+    pub fn torque_scale(&self) -> Result<TorqueScale, String> {
+        TorqueScale::from_exponent(self.torque_exp.ok_or("尚未读取设备力矩指数（电流配置页 2）")?)
     }
 }
 
@@ -833,7 +810,18 @@ pub fn current_scale(config: Option<&CurrentConfig>) -> Result<f64, String> {
     Ok(limit / voltage_limit)
 }
 
-/// 把安培指令换成输出轴牛·米。电流限幅与 `current_command_to_pu` 相同，再乘转矩常数和减速比。
+/// 编码直接 Iq，零电流也使用本帧。只有固件明确支持时才能发送。
+pub fn pack_direct_iq(amps: f64, config: Option<&CurrentConfig>) -> Result<[u8; 8], String> {
+    if config.and_then(|cfg| cfg.direct_iq) != Some(true) {
+        return Err("设备未声明独立 Iq 指令能力".into());
+    }
+    validate_current_amps(amps, config)?;
+    let mut data = [0; 8];
+    data[..2].copy_from_slice(&((amps / CURRENT_LSB).round() as i16).to_le_bytes());
+    Ok(data)
+}
+
+/// 根据电机参数估算等效输出轴力矩。发送直接 Iq 使用 `pack_direct_iq`。电流限幅与 `current_command_to_pu` 相同，再乘转矩常数和减速比。
 pub fn current_command_to_nm(amperes: f64, config: Option<&CurrentConfig>) -> Result<f64, String> {
     let _pu = current_command_to_pu(amperes, config)?;
     let config = config.ok_or("尚未读取设备电流配置")?;
@@ -848,77 +836,20 @@ pub fn current_command_to_nm(amperes: f64, config: Option<&CurrentConfig>) -> Re
 /// 把安培指令换成 Motion 前馈 pu。允许范围是设备限幅与 `HOST_CURRENT_CAP_A` 的较小值。
 pub fn current_command_to_pu(amperes: f64, config: Option<&CurrentConfig>) -> Result<f64, String> {
     let scale = current_scale(config)?;
-    let limit = config
-        .and_then(|c| c.i_limit)
-        .unwrap_or(0.0)
-        .min(HOST_CURRENT_CAP_A);
-    if !amperes.is_finite() || amperes.abs() > limit {
-        return Err(format!("电流指令须在 ±{limit} A 内"));
-    }
+    validate_current_amps(amperes, config)?;
     Ok(amperes / scale)
 }
 
-/// 校准上报。
-#[derive(Clone, Debug, PartialEq)]
-pub struct Calibration {
-    /// 序号。上电自动校准时可能为 0。
-    pub seq: u8,
-    /// 状态字节。
-    pub state: u8,
-    /// 状态名称。
-    pub state_name: String,
-    /// 进度，百分比。
-    pub progress: u8,
-    /// 阶段字节。
-    pub stage: u8,
-    /// 阶段名称。
-    pub stage_name: String,
-    /// 错误码。
-    pub error: u16,
-    /// 错误名称。
-    pub error_name: String,
-}
-
-/// 解析校准上报。
-pub fn unpack_cali(data: &[u8; 8]) -> Calibration {
-    let state = data[1];
-    let stage = data[3];
-    let error = u16::from_le_bytes([data[4], data[5]]);
-    Calibration {
-        seq: data[0],
-        state,
-        state_name: match state {
-            0x00 => "IDLE".into(),
-            0x01 => "RUNNING".into(),
-            0x02 => "SUCCESS".into(),
-            0x03 => "FAILED".into(),
-            other => format!("0x{other:02X}"),
-        },
-        progress: data[2],
-        stage,
-        stage_name: match stage {
-            0x00 => "IDLE".into(),
-            0x01 => "PRE_CHECK".into(),
-            0x02 => "MOTOR_ALIGNMENT".into(),
-            0x03 => "ENCODER_SAMPLING".into(),
-            0x04 => "PARAMETER_CALCULATION".into(),
-            0x05 => "PARAMETER_SAVE".into(),
-            0x06 => "COMPLETE".into(),
-            other => format!("0x{other:02X}"),
-        },
-        error,
-        error_name: match error {
-            0x0000 => "NO_ERROR".into(),
-            0x0001 => "INVALID_STATE".into(),
-            0x0002 => "ENCODER_SIGNAL_ERROR".into(),
-            0x0003 => "CALIBRATION_TIMEOUT".into(),
-            0x0004 => "CALIBRATION_DATA_INVALID".into(),
-            0x0005 => "PARAMETER_SAVE_FAILED".into(),
-            0x0006 => "MOTOR_CONTROL_ERROR".into(),
-            0x00FF => "INTERNAL_ERROR".into(),
-            other => format!("0x{other:04X}"),
-        },
+fn validate_current_amps(amperes: f64, config: Option<&CurrentConfig>) -> Result<(), String> {
+    let rated = config.and_then(|c| c.i_limit).ok_or("尚未读取设备电流上限")?;
+    if !rated.is_finite() || rated <= 0.0 {
+        return Err("设备返回的电流上限无效".into());
     }
+    let limit = rated.min(HOST_CURRENT_CAP_A);
+    if !amperes.is_finite() || amperes.abs() > limit {
+        return Err(format!("电流指令须在 ±{limit} A 内"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -935,21 +866,62 @@ mod tests {
         data
     }
 
+    fn unit() -> TorqueScale {
+        TorqueScale::from_exponent(0).unwrap()
+    }
+
     #[test]
     fn config_pages_and_nondefault_scale() {
         let mut config = CurrentConfig::default();
         config.apply_page(&unpack_current_config(&pack_config(0, 17, 2000, 5000, 500)).unwrap());
-        config.apply_page(&unpack_current_config(&pack_config(1, 18, 7477, 16211, 20000)).unwrap());
+        config.apply_page(&unpack_current_config(&pack_config(1, 18, 7477, 8106, 20000)).unwrap());
         assert_eq!(config.i_limit, Some(2.0));
         assert_eq!(config.kp, Some(7.477));
-        assert_eq!(config.ki, Some(16211.0));
+        assert_eq!(config.ki, Some(16212.0));
         assert_eq!(current_scale(Some(&config)).unwrap(), 4.0);
         assert_eq!(current_command_to_pu(1.0, Some(&config)).unwrap(), 0.25);
-        config.kt = Some(0.2);
-        config.gear = Some(1.0);
-        let data = pack_motion(0.0, 0.0, current_command_to_nm(-1.0, Some(&config)).unwrap());
-        let ff = i16::from_le_bytes([data[6], data[7]]) as f64 * TORQUE_LSB;
-        assert!((ff + 0.2).abs() < TORQUE_LSB);
+        assert!(config.torque_scale().is_err());
+        config.apply_page(&unpack_current_config(&pack_config(2, 19, 200, 100, 0x0101)).unwrap());
+        assert_eq!(config.kt, Some(0.2));
+        assert_eq!(config.gear, Some(1.0));
+        assert_eq!(config.torque_exp, Some(1));
+        let scale = config.torque_scale().unwrap();
+        let data = pack_motion(0.0, 0.0, current_command_to_nm(-1.0, Some(&config)).unwrap(), scale);
+        assert_eq!(i16::from_le_bytes([data[6], data[7]]), -20);
+        assert!((unpack_feedback(&data, scale).torque + 0.2).abs() < 1e-12);
+    }
+
+    #[test]
+    fn torque_scale_applies_to_torque_and_motion_gains_only() {
+        let ten = TorqueScale::from_exponent(1).unwrap();
+        assert!(TorqueScale::from_exponent(4).is_err());
+        assert!((ten.torque_max() - 327.67).abs() < 1e-9);
+        let motion = pack_gains(MODE_MOTION, 3, 50.0, 9.0, 2.0, ten);
+        assert_eq!(&motion[2..], &[0xF4, 0x01, 0, 0, 0xC8, 0x00]);
+        let back = unpack_gains(&motion, ten);
+        assert!((back.kp - 50.0).abs() < 1e-9 && back.ki == 0.0 && (back.kd - 2.0).abs() < 1e-9);
+        let pos = pack_gains(MODE_POSITION, 4, 20.0, 0.5, 1.25, ten);
+        assert_eq!(pos, pack_gains(MODE_POSITION, 4, 20.0, 0.5, 1.25, unit()));
+        assert_eq!(pack_gains(MODE_VELOCITY, 5, 0.1, 0.2, 9.0, ten)[6..], [0, 0]);
+    }
+
+    #[test]
+    fn direct_iq_uses_signed_milliamps_and_advertised_capability() {
+        let mut config = CurrentConfig::default();
+        config.apply_page(&unpack_current_config(&pack_config(0, 1, 2000, 4500, 500)).unwrap());
+        assert!(pack_direct_iq(0.0, Some(&config)).is_err());
+        for flags in [0, 2, 1] {
+            config.apply_page(&unpack_current_config(&pack_config(2, 2, 0, 0, flags)).unwrap());
+            assert_eq!(pack_direct_iq(0.0, Some(&config)).is_ok(), flags == 1);
+        }
+        assert_eq!(pack_direct_iq(-0.125, Some(&config)).unwrap(), [0x83, 0xff, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(pack_direct_iq(0.0, Some(&config)).unwrap(), [0; 8]);
+        assert_eq!(&pack_direct_iq(2.0, Some(&config)).unwrap()[..2], &2000i16.to_le_bytes());
+        for amps in [2.001, -2.001, f64::NAN, f64::INFINITY] {
+            assert!(pack_direct_iq(amps, Some(&config)).is_err());
+        }
+        assert_eq!(ids(63).iq_cmd, 0x4ff);
+        assert!(is_realtime(ids(1).iq_cmd));
     }
 
     #[test]
@@ -975,12 +947,6 @@ mod tests {
             };
             assert!(current_command_to_pu(amps, Some(&config)).is_err());
         }
-        let five = CurrentConfig {
-            i_limit: Some(5.0),
-            v_limit: Some(0.5),
-            ..CurrentConfig::default()
-        };
-        assert_eq!(current_command_to_pu(5.0, Some(&five)).unwrap(), 0.5);
         let ten = CurrentConfig {
             i_limit: Some(10.0),
             v_limit: Some(0.5),
@@ -1004,63 +970,66 @@ mod tests {
     }
 
     #[test]
-    fn legacy_status_never_infers_inner_loop() {
-        for mode in 0..3u8 {
-            for inner in 0..2u8 {
-                let mut frame = [0u8; 8];
-                frame[0] = 2;
-                frame[3..5].copy_from_slice(&2400u16.to_le_bytes());
-                frame[7] = mode * 32 + inner * 128;
-                let legacy = unpack_status(&frame, false);
-                let modern = unpack_status(&frame, true);
-                assert!(legacy.inner_loop.is_none());
-                assert_eq!(legacy.mode, mode);
-                assert_eq!(legacy.warn, 0);
-                assert_eq!(modern.inner_loop, Some(inner));
-            }
-        }
+    fn command_lease_follows_send_rate() {
+        assert_eq!(pack_cmd_timeout(7, 0x0123), [CMD_SET_CMD_TIMEOUT, 7, 0x23, 0x01, 0, 0, 0, 0]);
+        assert_eq!(lease_ms_for_rate(200.0).unwrap(), 40);
+        assert_eq!(lease_ms_for_rate(1000.0).unwrap(), CMD_LEASE_MS_MIN);
+        assert_eq!(lease_ms_for_rate(8.0).unwrap(), CMD_LEASE_MS_MAX);
+        assert!(lease_ms_for_rate(7.9).is_err());
+        assert!(lease_ms_for_rate(f64::NAN).is_err());
+        assert!(fault_name(FAULT_CMD_TIMEOUT).contains("COMMAND_TIMEOUT"));
     }
 
     #[test]
-    fn capability_and_fault_names() {
-        assert!(!unpack_device_info(&[9, 1, 0, 2, 1, 3, 1, 1]).current_loop);
-        assert!(unpack_device_info(&[9, 1, 0, 2, 1, 11, 1, 2]).current_loop);
-        assert!(fault_name(1 << 11).contains("CURRENT_SAMPLE_FAULT"));
-        assert!(fault_name(2).contains("OVER_CURRENT"));
-        assert!(!unpack_device_info(&[9, 1, 0, 2, 1, 0x1B, 1, 3]).position_warn);
-        assert!(unpack_device_info(&[9, 1, 0, 2, 1, 0x3B, 1, 4]).position_warn);
-        assert!(!unpack_device_info(&[9, 1, 0, 2, 1, 0x3B, 1, 4]).temp_sensor);
-        assert!(unpack_device_info(&[9, 1, 0, 2, 1, 0x7B, 1, 4]).temp_sensor);
+    fn device_info_pages() {
+        let basic = unpack_device_info(&[9, 1, 0, 2, 1, 0xCB, 1, 9]);
+        assert!(basic.current_loop && basic.temp_sensor && basic.commission && !basic.factory);
+        assert_eq!(unpack_ext_caps(&[9, 1, 0, 2, 1, 0, 0, 0]), ExtCaps { sync: true });
+        assert_eq!(unpack_ext_caps(&[9, 1, 0, 2, 0, 0, 0, 0]), ExtCaps { sync: false });
     }
 
     #[test]
-    fn warning_bits() {
+    fn fault_and_warning_names() {
+        assert!(fault_name(FAULT_CURRENT_SENSE).contains("CURRENT_SAMPLE_FAULT"));
+        assert_eq!(fault_name(FAULT_OVER_CURRENT | 0x400), "OVER_CURRENT,0x0400");
         let mut frame = [0u8; 8];
-        frame[0] = 2;
+        frame[0] = STATE_RUNNING;
         frame[7] = 0x80 | 0x20 | WARN_TEMP | WARN_ABS_UNKNOWN;
-        let status = unpack_status(&frame, true);
+        let status = unpack_status(&frame);
         assert_eq!(status.warn, WARN_TEMP | WARN_ABS_UNKNOWN);
-        assert_eq!(status.mode, 1);
-        assert_eq!(status.inner_loop, Some(1));
+        assert_eq!(status.mode, MODE_VELOCITY);
+        assert_eq!(status.inner_loop, INNER_LOOP_CURRENT);
         assert_eq!(warn_name(0), "NONE");
-        assert_eq!(warn_name(WARN_TEMP), "MOTOR_TEMPERATURE_WARNING");
-        assert_eq!(warn_name(WARN_ABS_UNKNOWN), "ABS_POSITION_UNKNOWN");
-        assert_eq!(
-            warn_name(status.warn),
-            "MOTOR_TEMPERATURE_WARNING,ABS_POSITION_UNKNOWN"
-        );
-        assert_eq!(warn_name(0x12), "ABS_POSITION_UNKNOWN,0x02");
+        assert_eq!(warn_name(status.warn), "MOTOR_TEMPERATURE_WARNING,ABS_POSITION_UNKNOWN");
+        assert_eq!(warn_name(0x12), "BUS_VOLTAGE_WARNING,ABS_POSITION_UNKNOWN");
+        assert_eq!(warn_name(WARN_CURRENT_LIMIT | 0x08), "CURRENT_LIMIT_ACTIVE");
     }
 
     #[test]
     fn node_id_mask_roundtrip() {
         for node in 1..=63u8 {
             let ids = ids(node);
-            for id in [ids.motion, ids.vel, ids.gains, ids.pos, ids.mgmt, ids.ack, ids.fb, ids.status, ids.cali, ids.current, ids.current_config] {
+            for id in [ids.motion, ids.vel, ids.gains, ids.pos, ids.mgmt, ids.ack, ids.fb, ids.status, ids.current, ids.current_config, ids.drive_diag] {
                 assert_eq!(node_of(id), Some(node));
             }
             assert!(is_realtime(ids.motion) && is_realtime(ids.vel) && is_realtime(ids.pos));
             assert!(!is_realtime(ids.mgmt));
+        }
+    }
+
+    /// 生成物与规格同步：规格改了却没重新生成时失败。
+    #[test]
+    fn generated_spec_is_current() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let script = root.join("scripts/gen_protocol.py");
+        if !script.exists() {
+            return;
+        }
+        let status = ["python", "python3"].iter().find_map(|python| {
+            std::process::Command::new(python).arg(&script).arg("--check").current_dir(&root).status().ok()
+        });
+        if let Some(status) = status {
+            assert!(status.success(), "spec.rs 与 protocol/yfoc_protocol.toml 不同步，请运行 scripts/gen_protocol.py");
         }
     }
 }

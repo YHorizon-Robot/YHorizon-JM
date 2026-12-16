@@ -8,7 +8,7 @@ fn main() -> Result<(), String> {
     let node = node.parse().map_err(|_| "节点号应为 1～63")?;
     let bus = can::open(interface, channel, 1_000_000).map_err(|e| e.to_string())?;
     let mut joint = Joint::new(bus, node)?;
-    let device = joint.discover()?.ok_or("节点未应答设备查询")?;
+    let device = joint.discover()?;
     let status = joint.status()?;
     let feedback = joint.feedback()?;
     println!(

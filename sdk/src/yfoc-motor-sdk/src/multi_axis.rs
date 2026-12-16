@@ -1,18 +1,17 @@
-//! 固件 1.6 预装一至两段位置轨迹，共同启动并以 200 Hz 反馈。
+//! 组同步：各轴预装一至两段位置轨迹，共同启动并按同步节拍反馈。
 //! START 后的同步帧仅携带周期号。每拍的各轴反馈通过 [`Event::Cycle`] 返回。
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use yfoc_can::{CanBus, Frame};
+use yfoc_protocol::{sync as sy, CAN_MGMT, CAN_STATUS, CAN_SYNC, CAN_SYNC_FB, CAN_SYNC_REPLY};
 
-pub const PERIOD: Duration = Duration::from_millis(5);
-pub const MAX_AXES: usize = 16;
-const SYNC: u32 = 0x080;
-const CAPS: u8 = 0x40;
-const TARGET: u8 = 0x41;
-const ARM: u8 = 0x42;
-const SECOND: u8 = 0x43;
-const LIMITS: u8 = 0x44;
+/// 同步节拍周期。
+pub const PERIOD: Duration = Duration::from_millis(1000 / sy::BEAT_HZ as u64);
+pub const MAX_AXES: usize = sy::SLOTS as usize;
+/** @brief 每段轨迹时长范围，s，由固件接受的同步节拍数换算。 */
+const MIN_SECONDS: f64 = sy::DURATION_MIN as f64 / sy::BEAT_HZ as f64;
+const MAX_SECONDS: f64 = sy::DURATION_MAX as f64 / sy::BEAT_HZ as f64;
 
 #[derive(Clone, Debug)]
 pub struct Axis {
@@ -31,9 +30,9 @@ impl Plan {
     pub fn validate(&self) -> Result<(), String> {
         if self.axes.is_empty()
             || self.axes.len() > MAX_AXES
-            || !(0.2..=60.0).contains(&self.seconds)
+            || !(MIN_SECONDS..=MAX_SECONDS).contains(&self.seconds)
         {
-            return Err("需要 1～16 个轴，每段时长 0.2～60 秒".into());
+            return Err(format!("需要 1～{MAX_AXES} 个轴，每段时长 {MIN_SECONDS}～{MAX_SECONDS} 秒"));
         }
         let mut ids = HashSet::new();
         for axis in &self.axes {
@@ -121,7 +120,7 @@ impl Link<'_> {
         d[0] = op;
         d[2..4].copy_from_slice(&self.token.to_le_bytes());
         d[4..6].copy_from_slice(&cycle.to_le_bytes());
-        self.send(SYNC, d)
+        self.send(CAN_SYNC, d)
     }
     fn request(&mut self, node: u8, op: u8, value: [u8; 4]) -> Result<[u8; 8], String> {
         self.seq = self.seq.wrapping_add(1);
@@ -130,7 +129,7 @@ impl Link<'_> {
         d[4..].copy_from_slice(&value);
         for _ in 0..2 {
             self.check()?;
-            self.send(0x200 + u32::from(node), d)?;
+            self.send(CAN_MGMT + u32::from(node), d)?;
             let until = Instant::now() + Duration::from_millis(80);
             while Instant::now() < until {
                 self.check()?;
@@ -139,15 +138,15 @@ impl Link<'_> {
                     .recv_timeout(Duration::from_millis(1))
                     .map_err(|e| e.to_string())?
                 {
-                    if f.id != 0x500 + u32::from(node) || f.data[..2] != d[..2] {
+                    if f.id != CAN_SYNC_REPLY + u32::from(node) || f.data[..2] != d[..2] {
                         continue;
                     }
                     if f.data[2] != 0 || f.data[3] != 1 {
                         let reason = match f.data[2] {
-                            1 => "请求无效",
-                            2 => "节点忙",
-                            3 => "标定、内环、增益、位置或静止条件未就绪",
-                            4 => "行程或轨迹限值",
+                            sy::ERR_INVALID => "请求无效",
+                            sy::ERR_BUSY => "节点忙",
+                            sy::ERR_NOT_READY => "标定、内环、增益、位置或静止条件未就绪",
+                            sy::ERR_LIMIT => "行程或轨迹限值",
                             _ => "同步协议版本不匹配",
                         };
                         return Err(format!("节点 {node} 命令 {op:#04x}：{reason}"));
@@ -186,15 +185,15 @@ pub fn execute(
     };
     let result = run(&mut link, plan, &mut event);
     // Token-specific stop also invalidates unstarted work after a partial preparation.
-    let stop = link.clock(3, 0);
+    let stop = link.clock(sy::CLOCK_STOP, 0);
     if result.is_err() || stop.is_err() {
-        let _ = link.clock(3, 0);
+        let _ = link.clock(sy::CLOCK_STOP, 0);
     }
     let summary = result?;
     stop?;
     std::thread::sleep(Duration::from_millis(2));
     for axis in &plan.axes {
-        link.request(axis.node, CAPS, [0; 4])
+        link.request(axis.node, sy::OP_CAPS, [0; 4])
             .map_err(|e| format!("结束后未确认节点空闲：{e}"))?;
     }
     Ok(summary)
@@ -204,45 +203,45 @@ fn run(link: &mut Link<'_>, plan: &Plan, event: &mut impl FnMut(Event)) -> Resul
     let mut axes = Vec::new();
     let mut seconds = plan.seconds;
     for axis in &plan.axes {
-        let info = link.request(axis.node, CAPS, [0; 4])?;
+        let info = link.request(axis.node, sy::OP_CAPS, [0; 4])?;
         let origin = f64::from(i32le(&info[4..])) * 0.001;
-        let limits = link.request(axis.node, LIMITS, [0; 4])?;
+        let limits = link.request(axis.node, sy::OP_LIMITS, [0; 4])?;
         let vmax = f64::from(u16le(&limits[4..])) * 0.001;
         let acc = f64::from(u16le(&limits[6..])) * 0.001;
         let distance = (axis.target - origin)
             .abs()
             .max((axis.second.unwrap_or(axis.target) - axis.target).abs());
-        if distance > 30.0
-            || (axis.second.unwrap_or(axis.target) - origin).abs() > 30.0
+        if distance > sy::SPAN_MAX
+            || (axis.second.unwrap_or(axis.target) - origin).abs() > sy::SPAN_MAX
             || vmax <= 0.0
             || acc <= 0.0
         {
             return Err(format!("节点 {} 的目标或限值超出同步轨迹范围", axis.node));
         }
         seconds = seconds
-            .max(1.875 * distance / vmax)
-            .max((5.775 * distance / acc).sqrt());
+            .max(sy::V_PEAK * distance / vmax)
+            .max((sy::A_PEAK * distance / acc).sqrt());
         axes.push(AxisState {
             origin,
             latest: None,
             count: 0,
         });
     }
-    if seconds > 60.0 {
-        return Err("满足轴限值所需时长超过 60 秒".into());
+    if seconds > MAX_SECONDS {
+        return Err(format!("满足轴限值所需时长超过 {MAX_SECONDS} 秒"));
     }
-    let duration = (seconds * 200.0).ceil() as u16;
+    let duration = (seconds * f64::from(sy::BEAT_HZ)).ceil() as u16;
     let total = duration * if plan.axes[0].second.is_some() { 2 } else { 1 };
     let staging_started = Instant::now();
     for (slot, (axis, state)) in plan.axes.iter().zip(&mut axes).enumerate() {
-        link.request(axis.node, TARGET, mm(axis.target).to_le_bytes())?;
+        link.request(axis.node, sy::OP_TARGET, mm(axis.target).to_le_bytes())?;
         if let Some(goal) = axis.second {
-            link.request(axis.node, SECOND, mm(goal).to_le_bytes())?;
+            link.request(axis.node, sy::OP_SECOND, mm(goal).to_le_bytes())?;
         }
         let [lo, hi] = duration.to_le_bytes();
         let ack = link.request(
             axis.node,
-            ARM,
+            sy::OP_ARM,
             [lo, hi, slot as u8, axis.second.is_some() as u8],
         )?;
         state.origin = f64::from(i32le(&ack[4..])) * 0.001;
@@ -251,7 +250,7 @@ fn run(link: &mut Link<'_>, plan: &Plan, event: &mut impl FnMut(Event)) -> Resul
             axis.node,
             slot + 1,
             plan.axes.len(),
-            f64::from(duration) / 200.0
+            f64::from(duration) / f64::from(sy::BEAT_HZ)
         )));
     }
     let mut index = [None; 64];
@@ -271,8 +270,8 @@ fn run(link: &mut Link<'_>, plan: &Plan, event: &mut impl FnMut(Event)) -> Resul
     if staging_started.elapsed() >= Duration::from_millis(1700) {
         return Err("准备超时，已取消本次同步启动".into());
     }
-    link.clock(1, 0)?;
-    event(Event::Status("运行中 · 同步和每轴反馈均为 200 Hz".into()));
+    link.clock(sy::CLOCK_START, 0)?;
+    event(Event::Status(format!("运行中 · 同步和每轴反馈均为 {} Hz", sy::BEAT_HZ).into()));
     loop {
         link.check()?;
         let elapsed = start.elapsed();
@@ -294,7 +293,7 @@ fn run(link: &mut Link<'_>, plan: &Plan, event: &mut impl FnMut(Event)) -> Resul
                 return Err("轨迹结束后 2 秒内未全部到位".into());
             }
             cycle = due;
-            link.clock(2, cycle)?;
+            link.clock(sy::CLOCK_BEAT, cycle)?;
             clocks += 1;
             max_gap = max_gap.max(gap);
             last = Instant::now();
@@ -308,16 +307,16 @@ fn run(link: &mut Link<'_>, plan: &Plan, event: &mut impl FnMut(Event)) -> Resul
             std::thread::sleep(Duration::from_micros(100));
             continue;
         };
-        if (0x381..=0x3bf).contains(&f.id)
-            && index[(f.id - 0x380) as usize].is_some()
+        if (CAN_STATUS + 1..=CAN_STATUS + 63).contains(&f.id)
+            && index[(f.id - CAN_STATUS) as usize].is_some()
             && u16le(&f.data[1..]) != 0
         {
-            return Err(format!("节点 {} 报告驱动故障", f.id - 0x380));
+            return Err(format!("节点 {} 报告驱动故障", f.id - CAN_STATUS));
         }
-        if !(0x541..=0x57f).contains(&f.id) || u16le(&f.data) != link.token {
+        if !(CAN_SYNC_FB + 1..=CAN_SYNC_FB + 63).contains(&f.id) || u16le(&f.data) != link.token {
             continue;
         }
-        let node = (f.id - 0x540) as u8;
+        let node = (f.id - CAN_SYNC_FB) as u8;
         let Some(i) = index[usize::from(node)] else {
             continue;
         };
@@ -419,16 +418,16 @@ mod tests {
         fn send(&mut self, f: &Frame) -> Result<(), CanError> {
             let d = &f.data;
             let token = u16le(&d[2..]);
-            if f.id == SYNC {
+            if f.id == CAN_SYNC {
                 let cycle = u16le(&d[4..]);
-                if d[0] == 3 {
+                if d[0] == sy::CLOCK_STOP {
                     self.stops += 1;
                     for a in self.nodes.values_mut().filter(|a| a.token == token) {
                         a.ready = false;
                     }
                     return Ok(());
                 }
-                if d[0] == 1 {
+                if d[0] == sy::CLOCK_START {
                     assert!(self.nodes.values().all(|a| a.ready && a.token == token));
                     self.starts += 1;
                 }
@@ -447,7 +446,7 @@ mod tests {
                     data[2..4].copy_from_slice(&cycle.to_le_bytes());
                     data[4..6].copy_from_slice(&(mm(position) as i16).to_le_bytes());
                     let fb = Frame {
-                        id: 0x540 + u32::from(node),
+                        id: CAN_SYNC_FB + u32::from(node),
                         data,
                     };
                     let mut stale = fb;
@@ -455,29 +454,29 @@ mod tests {
                     self.frames.extend([stale, fb, fb]);
                 }
             } else {
-                let node = (f.id - 0x200) as u8;
+                let node = (f.id - CAN_MGMT) as u8;
                 if let Some(a) = self.nodes.get_mut(&node) {
                     let mut data = [d[0], d[1], 0, 1, 0, 0, 0, 0];
                     match d[0] {
-                        CAPS => {
+                        sy::OP_CAPS => {
                             if a.ready {
-                                data[2] = 2;
+                                data[2] = sy::ERR_BUSY;
                             }
                         }
-                        LIMITS => {
+                        sy::OP_LIMITS => {
                             data[4..6].copy_from_slice(&30000u16.to_le_bytes());
                             data[6..].copy_from_slice(&10000u16.to_le_bytes());
                         }
-                        TARGET => {
+                        sy::OP_TARGET => {
                             a.target = f64::from(i32le(&d[4..])) * 0.001;
                             a.token = token;
                         }
-                        SECOND => a.second = Some(f64::from(i32le(&d[4..])) * 0.001),
-                        ARM => {
+                        sy::OP_SECOND => a.second = Some(f64::from(i32le(&d[4..])) * 0.001),
+                        sy::OP_ARM => {
                             assert_eq!(token, a.token);
                             assert_eq!(d[6], node - 1);
                             if self.refuse_arm == Some(node) {
-                                data[2] = 3;
+                                data[2] = sy::ERR_NOT_READY;
                             } else {
                                 a.ready = true;
                                 a.duration = u16le(&d[4..]);
@@ -486,7 +485,7 @@ mod tests {
                         _ => panic!("unexpected group request"),
                     }
                     self.frames.push_back(Frame {
-                        id: 0x500 + u32::from(node),
+                        id: CAN_SYNC_REPLY + u32::from(node),
                         data,
                     });
                 }

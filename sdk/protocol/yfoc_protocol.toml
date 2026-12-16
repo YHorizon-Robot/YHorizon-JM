@@ -1,0 +1,378 @@
+# YFOCV3 CAN 协议与参数记录的唯一规格。
+#
+# scripts/gen_protocol.py 由本文件生成：
+#   App/can_protocol.h                    固件（名字加各组的 C 前缀）
+#   sdk/src/yfoc-protocol/src/spec.rs     上位机（名字不变，按组放进模块）
+# 改动后运行 `python scripts/gen_protocol.py`；测试会用 `--check` 校验生成物是否同步。
+#
+# 表名为 <组>.<类型>。类型：u8 u16 u32 usize f64。
+# 值可以是整数、浮点、4 字符 ASCII 魔数（按小端拼成 u32），或同组已定义的名字。
+
+[groups]
+# 组名 = [C 前缀, Rust 模块（空串表示 crate 根）]
+wire = ["YP_", ""]
+commission = ["YP_CM_", "commission"]
+profile = ["PROFILE_", "profile"]
+sync = ["YP_SY_", "sync"]
+
+# ---------------------------------------------------------------- 基础协议
+
+[wire.u32]
+CAN_MOTION = 0x100
+CAN_VEL = 0x140
+CAN_GAINS = 0x180
+CAN_POS = 0x1C0
+CAN_MGMT = 0x200
+CAN_ACK = 0x280
+CAN_FB = 0x300
+CAN_STATUS = 0x380
+CAN_CURRENT = 0x400
+CAN_CURRENT_CONFIG = 0x440
+CAN_COMMISSION = 0x480
+CAN_IQ_CMD = 0x4C0
+CAN_SYNC = 0x080
+CAN_SYNC_REPLY = 0x500
+CAN_SYNC_FB = 0x540
+CAN_DRIVE_DIAG = 0x580
+# 广播管理帧（节点号 0），只接受 DISABLE。
+CAN_BROADCAST = "CAN_MGMT"
+# 扩展能力（GET_DEVICE_INFO 参数 1 的 Byte4）。
+XCAP_SYNC = 0x01
+# 固件镜像里唯一的一份板卡标识：{IMAGE_IDENT_MAGIC, BOARD_*, ~BOARD_*}，三个小端 u32。
+# 烧录工具据此拒绝写错板卡的镜像。
+IMAGE_IDENT_MAGIC = "YFBD"
+
+[wire.u8]
+CMD_DISABLE = 0x02
+CMD_SET_ZERO = 0x03
+CMD_CLEAR_FAULT = 0x04
+CMD_SET_MODE = 0x06
+CMD_SET_NODE_ID = 0x07
+CMD_SAVE_USER_PARAMS = 0x08
+CMD_GET_DEVICE_INFO = 0x09
+CMD_SET_INNER_LOOP = 0x0A
+CMD_SET_CMD_TIMEOUT = 0x0B
+CMD_GET_STATUS = 0x10
+CMD_GET_FEEDBACK = 0x11
+CMD_SET_GAINS = 0x20
+CMD_GET_GAINS = 0x21
+CMD_GET_CURRENT_CONFIG = 0x22
+CMD_GET_CURRENT_STATE = 0x23
+CMD_GET_DRIVE_DIAG = 0x24
+
+RES_OK = 0x00
+RES_INVALID_COMMAND = 0x01
+RES_INVALID_STATE = 0x02
+RES_OUT_OF_RANGE = 0x03
+RES_FAULT_ACTIVE = 0x04
+RES_BUSY = 0x05
+RES_INTERNAL_ERROR = 0x06
+
+STATE_DISABLED = 0x00
+STATE_READY = 0x01
+STATE_RUNNING = 0x02
+STATE_FAULT = 0x03
+STATE_CALIBRATING = 0x04
+
+MODE_MOTION = 0x00
+MODE_VELOCITY = 0x01
+MODE_POSITION = 0x02
+
+INNER_LOOP_VOLTAGE = 0
+INNER_LOOP_CURRENT = 1
+
+CAP_ENCODER2 = 0x01
+CAP_CURRENT = 0x02
+CAP_FACTORY = 0x04
+CAP_CURRENT_LOOP = 0x08
+CAP_CONTROL_EXT = 0x10
+CAP_POSITION_WARN = 0x20
+CAP_TEMP_SENSOR = 0x40
+CAP_COMMISSION = 0x80
+
+WARN_TEMP = 0x01
+WARN_BUS_VOLTAGE = 0x02
+WARN_CURRENT_LIMIT = 0x04
+WARN_ABS_UNKNOWN = 0x10
+
+# GET_STATUS 应答 Byte7：bit0-4 警告位，bit5-6 外环模式，bit7 内环。
+STATUS_WARN_MASK = 0x1F
+STATUS_MODE_SHIFT = 5
+STATUS_MODE_MASK = 0x03
+STATUS_INNER_SHIFT = 7
+
+# 板卡编号：GET_DEVICE_INFO 基本页 Byte4、试验 INFO 第 0 页 Byte1。
+BOARD_YH_JM = 1
+BOARD_YH_JM2 = 2
+BOARD_YH_ESC_G4 = 3
+
+# GET_DEVICE_INFO 的参数：0 基本信息，1 扩展能力。
+DEVICE_INFO_BASIC = 0
+DEVICE_INFO_EXT = 1
+
+[wire.u16]
+FAULT_OVER_TEMP = 0x0001
+FAULT_OVER_CURRENT = 0x0002
+FAULT_OVER_VOLTAGE = 0x0004
+FAULT_UNDER_VOLTAGE = 0x0008
+FAULT_ENCODER = 0x0010
+FAULT_STALL_OVERLOAD = 0x0020
+FAULT_DRIVER = 0x0040
+FAULT_CMD_TIMEOUT = 0x0080
+FAULT_POSITION_ERROR = 0x0100
+FAULT_MOTOR_PHASE = 0x0200
+# bit10 保留：未标定是状态 DISABLED，不是故障。
+FAULT_CURRENT_SENSE = 0x0800
+
+# 实时指令租约，ms。默认值对应 200 Hz 发送的 10 个周期；SET_CMD_TIMEOUT 只改 RAM。
+CMD_LEASE_MS_MIN = 10
+CMD_LEASE_MS_MAX = 1000
+CMD_LEASE_MS_DEFAULT = 50
+
+[wire.f64]
+# 位置，rad。
+POS_LSB = 0.0001
+# 速度，rad/s。
+VEL_LSB = 0.1
+# 输出轴力矩，Nm。运控前馈和反馈共用；实际 LSB 再乘 10^TORQUE_EXP。
+TORQUE_LSB = 0.001
+# 运控 Kp，Nm/rad；实际 LSB 再乘 10^TORQUE_EXP。
+KP_LSB_MOTION = 0.01
+# 运控 Kd，Nm·s/rad；实际 LSB 再乘 10^TORQUE_EXP。
+KD_LSB_MOTION = 0.001
+KP_LSB_VEL = 0.001
+KI_LSB_VEL = 0.001
+KP_LSB_POS = 0.01
+KI_LSB_POS = 0.001
+KD_LSB_POS = 0.001
+VBUS_LSB = 0.01
+TEMP_LSB = 0.1
+# 相电流，A。电流实测、电流上限与直接电流指令共用。
+CURRENT_LSB = 0.001
+# 标幺电压。q 轴电压与电压上限共用。
+VOLT_PU_LSB = 0.0001
+# 电流环 Kp，V/A。
+CUR_KP_LSB = 0.001
+# 电流环 Ki，V/(A·s)。
+CUR_KI_LSB = 2.0
+# 力矩常数，Nm/A。
+KT_LSB = 0.001
+# 减速比。
+GEAR_LSB = 0.01
+# 线上整数类型能表示的最大值。
+U16_MAX = 65535.0
+I16_MAX = 32767.0
+
+[wire.usize]
+# GET_CURRENT_CONFIG 第 2 页 Byte7：力矩与运控增益的十进制指数 TORQUE_EXP。
+CURRENT_CONFIG_TORQUE_EXP_BYTE = 7
+
+# ---------------------------------------------------------------- 试验接口（0x200 + 节点，应答 0x480 + 节点）
+
+[commission.u8]
+OP_INFO = 0x30
+OP_START = 0x31
+OP_STATUS = 0x32
+OP_SAMPLE = 0x33
+OP_STOP = 0x34
+OP_READ = 0x35
+OP_WRITE = 0x36
+OP_PROFILE = 0x37
+OP_ERROR = 0x80
+VERSION = 1
+PROFILE_LOAD = 0
+PROFILE_COMMIT = 1
+PROFILE_DESIGN = 2
+
+KIND_ENC = 1
+KIND_DIR = 2
+KIND_RES = 3
+KIND_LD = 4
+KIND_LQ = 5
+KIND_CURRENT = 6
+KIND_VELOCITY = 7
+KIND_POSITION = 8
+KIND_COG = 9
+KIND_COG_CHECK = 10
+KIND_PIPE = 11
+
+ST_IDLE = 0
+ST_PREPARE = 1
+ST_RUN = 2
+ST_DONE = 3
+ST_FAILED = 4
+
+ERR_INVALID = 1
+ERR_BUSY = 2
+ERR_LIMIT = 3
+ERR_NO_CALI = 4
+ERR_FAULT = 5
+ERR_TIMEOUT = 6
+ERR_DATA = 7
+ERR_STORAGE = 8
+ERR_TRAVEL = 9
+ERR_SPEED = 10
+ERR_CURRENT_LIMIT = 11
+ERR_SUPPLY = 12
+ERR_SETTLE_TIMEOUT = 13
+ERR_TEMPERATURE = 14
+ERR_NOISE = 15
+ERR_SPIN = 16
+ERR_ECC = 17
+ERR_ZERO = 18
+ERR_TDIR = 19
+ERR_CORRECTION = 20
+
+# INFO 页号（参数 Byte0）。
+# 0 板卡与标定状态；1 编码器与减速比；2 母线、Kt 与已提交标志；3 零点；
+# 4 激励电压（扫频、方向、电阻平台，mV）；5 二阶角度补偿；6 整定能力；
+# 7 整定参数表（最低扫频电压 mV、单项试验 iq 上限 mA、库仑摩擦上限 mA）。
+# 8 本次辨识已测到的电阻和 d 轴电感：Byte0..1 为 mΩ，Byte2..5 为 µH。未测到为 0。
+# 9 外环频率：Byte0..1 为完成的流水线 token，Byte2..3 为请求值，Byte4..5 为设计值（0.1 Hz）。
+# 无已完成结果时返回全 0。请求值为 0 表示自动。
+INFO_PAGE_BOARD = 0
+INFO_PAGE_ENCODER = 1
+INFO_PAGE_LIVE = 2
+INFO_PAGE_ZERO = 3
+INFO_PAGE_VOLTAGES = 4
+INFO_PAGE_HARMONIC = 5
+INFO_PAGE_AUTOTUNE = 6
+INFO_PAGE_TUNING = 7
+INFO_PAGE_RL = 8
+INFO_PAGE_PIPE_OUTER = 9
+# INFO 第 0 页 Byte2。
+INFO_CALIBRATED = 0x01
+INFO_DUAL = 0x02
+INFO_CURRENT_LOOP = 0x04
+INFO_EXCITATION = 0x08
+
+[commission.u16]
+WN_DECI_MIN = 40
+WN_DECI_MAX = 800
+# INFO 第 6 页的整定能力位。
+CAP_SETTLE = 0x001
+CAP_STAGED_COG = 0x002
+CAP_RAMP = 0x004
+CAP_FF = 0x008
+CAP_PILOT = 0x010
+CAP_Q = 0x020
+CAP_ALIGNMENT = 0x040
+CAP_HALF_POSITION_P = 0x080
+CAP_PIPELINE = 0x100
+CAPS_ALL = 0x1FF
+# 二阶角度补偿半径上限，mrad（INFO 第 5 页）。
+HARMONIC_MAX_MRAD = 50
+
+[commission.u32]
+AUTOTUNE_MAGIC = "ATN2"
+# 全自动流水线试验的固件上限，ms。超时后固件自行以 ERR_TIMEOUT 停机。
+PIPE_LIMIT_MS = 140000
+
+# ---------------------------------------------------------------- 参数记录
+
+[profile.usize]
+W_FLAGS = 0
+W_RS = 1
+W_LD = 2
+W_LQ = 3
+W_CUR_KP = 4
+W_CUR_KI = 5
+W_ENC = 6
+W_OFFSET = 7
+W_VEL_KP = 8
+W_VEL_KI = 9
+W_POS_KP = 10
+W_POS_KI = 11
+W_POS_KD = 12
+W_SIN2 = 13
+W_COS2 = 14
+W_HARMONIC = 15
+W_TABLE = 16
+COG_POINTS = 256
+TABLE_END = 144
+W_EXT_MAGIC = "TABLE_END"
+W_PSI = 145
+W_KT = 146
+W_J = 147
+W_B = 148
+W_COULOMB = 149
+W_SIN1 = 150
+W_COS1 = 151
+W_MIT_KP = 152
+W_MIT_KD = 153
+W_BW = 154
+W_NOTCH_HZ = 155
+W_NOTCH_DEPTH = 156
+W_ECC = 157
+ECC_POINTS = 32
+WORDS = 173
+FRICTION_SHIFT = 16
+
+[profile.u32]
+HAS_RL = 0x01
+HAS_CURRENT = 0x02
+HAS_PID = 0x04
+HAS_ENC = 0x08
+HAS_AUX = 0x10
+HAS_COG = 0x20
+HAS_FRICTION = 0x40
+HALF_POSITION_P = 0x80
+FRICTION_MASK = 0xFFFF0040
+# 参数页标记，按字节顺序读作 "3MCY"。
+MAGIC = 0x59434D33
+# 扩展区标记，按字节顺序读作 "PFR2"。
+EXT_MAGIC = 0x32524650
+HARMONIC_MAGIC = "ECH2"
+
+[profile.f64]
+# 辨识与提交共用的边界。按电机推导的上限（增益、库仑摩擦）在固件 config.h。
+RS_MIN = 0.03
+RS_MAX = 40.0
+L_MIN = 0.000005
+L_MAX = 0.1
+CUR_KP_MIN = 0.01
+CUR_KI_MIN = 1.0
+PSI_MIN = 0.0001
+PSI_MAX = 0.5
+KT_MIN = 0.005
+KT_MAX = 5.0
+J_MIN = 0.0000001
+J_MAX = 0.05
+B_MAX = 0.5
+BW_MAX = 5000.0
+NOTCH_HZ_MAX = 4000.0
+NOTCH_DEPTH_MAX = 1.0
+COG_MAX_MA = 400.0
+ECC_MAX_MRAD = 50.0
+
+# ---------------------------------------------------------------- 多轴同步
+
+[sync.u8]
+OP_CAPS = 0x40
+OP_TARGET = 0x41
+OP_ARM = 0x42
+OP_SECOND = 0x43
+OP_LIMITS = 0x44
+CLOCK_START = 1
+CLOCK_BEAT = 2
+CLOCK_STOP = 3
+ERR_INVALID = 1
+ERR_BUSY = 2
+ERR_NOT_READY = 3
+ERR_LIMIT = 4
+
+# 同步槽位数，即一组最多的轴数；ARM 的槽号须小于它。
+SLOTS = 16
+
+[sync.u16]
+BEAT_HZ = 200
+# 每段轨迹时长范围，同步节拍数（200 Hz 下 0.2～60 s）。
+DURATION_MIN = 40
+DURATION_MAX = 12000
+
+[sync.f64]
+# 单轴目标相对当前位置、以及两段目标之间的最大行程，rad（输出轴）。
+SPAN_MAX = 30.0
+# 五次最小加加速度轨迹的峰值系数：v_max = V_PEAK·d/T，a_max = A_PEAK·d/T²（A_PEAK = 10/√3）。
+V_PEAK = 1.875
+A_PEAK = 5.7735

@@ -1,4 +1,0 @@
-python-can>=4.0
-PySide6>=6.6
-pyqtgraph>=0.13
-numpy>=1.24

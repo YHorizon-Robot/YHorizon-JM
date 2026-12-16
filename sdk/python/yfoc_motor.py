@@ -1,4 +1,4 @@
-"""YHorizon-JM joint motor SDK. Output-shaft position and speed use rad and rad/s."""
+"""YFOCV3 joint motor SDK. Output-shaft position and speed use rad and rad/s."""
 import ctypes as C
 from dataclasses import dataclass
 from enum import IntEnum

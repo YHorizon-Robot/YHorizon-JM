@@ -2,7 +2,7 @@
 
 [中文](Motor%20CAN%20Protocol%20V1.0.md) | [English](Motor%20CAN%20Protocol%20V1.0.en.md)
 
-> This English page is an older summary. Firmware 1.6 frame layouts, `DISABLE`, commissioning (`0x30`–`0x37`), and group sync are specified in the [Chinese protocol](Motor%20CAN%20Protocol%20V1.0.md). Several statements below, including “no DISABLE”, describe earlier firmware and do not match the current build.
+> This English page is an older summary. Firmware 1.8 frame layouts, `DISABLE`, direct Iq (`0x4C0+ID`), command timeout lease (`0x0B`), drive diagnostics (`0x24`), commissioning (`0x30`–`0x37`), and group sync (`0x080`, `0x40`–`0x44`) are specified in the [Chinese protocol](Motor%20CAN%20Protocol%20V1.0.md). Several statements below, including “no DISABLE” and “no timeout”, describe earlier firmware and do not match the current build.
 
 Protocol summary for YHorizon-JM. Classic CAN 2.0, 11-bit ID, DLC = 8, 1 Mbps, little-endian. Motor ID = 1~63. Position and velocity are on the **output shaft** (motor shaft / gear ratio 8).
 

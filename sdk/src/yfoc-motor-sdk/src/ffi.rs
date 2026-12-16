@@ -51,10 +51,8 @@ impl Bus {
         Ok(())
     }
     fn discover(&mut self) -> Result<&p::DeviceInfo> {
-        self.info = self.motor.discover()?;
-        self.info
-            .as_ref()
-            .ok_or_else(|| "device did not answer discovery".into())
+        let info = self.motor.discover()?;
+        Ok(self.info.insert(info))
     }
 }
 thread_local! { static ERROR: RefCell<CString> = RefCell::new(CString::default()); }
@@ -232,7 +230,7 @@ pub unsafe extern "C" fn yfoc_status(id: u64, n: i32, out: *mut Status) -> i32 {
             fault: s.fault.into(),
             warn: s.warn.into(),
             mode: s.mode.into(),
-            inner_loop: s.inner_loop.map_or(-1, i32::from),
+            inner_loop: s.inner_loop.into(),
             vbus: s.vbus,
             temp: s.temp,
         })
@@ -240,7 +238,7 @@ pub unsafe extern "C" fn yfoc_status(id: u64, n: i32, out: *mut Status) -> i32 {
 }
 #[no_mangle]
 pub unsafe extern "C" fn yfoc_feedback(id: u64, n: i32, out: *mut Feedback) -> i32 {
-    read(id, n, out, |b| Ok(b.motor.feedback()?.into()))
+    read(id, n, out, |b| Ok(b.identified()?.feedback()?.into()))
 }
 #[no_mangle]
 pub unsafe extern "C" fn yfoc_wait_feedback(id: u64, n: i32, ms: u32, out: *mut Feedback) -> i32 {
@@ -249,7 +247,7 @@ pub unsafe extern "C" fn yfoc_wait_feedback(id: u64, n: i32, ms: u32, out: *mut 
             return Err("null output".into());
         }
         match node(id, n, |b| {
-            b.motor.recv_feedback(Duration::from_millis(ms.into()))
+            b.identified()?.recv_feedback(Duration::from_millis(ms.into()))
         })? {
             Some(s) => {
                 out.write(s.into());
@@ -289,6 +287,10 @@ pub unsafe extern "C" fn yfoc_current_config(id: u64, n: i32, out: *mut Config) 
 }
 fn command(id: u64, n: i32, f: impl FnOnce(&mut Motor) -> Result<()>) -> i32 {
     api(|| node(id, n, |b| f(&mut b.motor)).map(|_| 0))
+}
+/// 需要设备配置（力矩倍率、电流能力）的命令。
+fn identified_command(id: u64, n: i32, f: impl FnOnce(&mut Motor) -> Result<()>) -> i32 {
+    api(|| node(id, n, |b| f(b.identified()?)).map(|_| 0))
 }
 #[no_mangle]
 pub extern "C" fn yfoc_set_mode(id: u64, n: i32, mode: i32) -> i32 {
@@ -330,10 +332,9 @@ pub extern "C" fn yfoc_set_inner(id: u64, n: i32, mode: i32) -> i32 {
 }
 #[no_mangle]
 pub extern "C" fn yfoc_motion_setup(id: u64, n: i32, kp: f64, kd: f64) -> i32 {
-    command(id, n, |m| {
-        if !(0.0..=f64::from(u16::MAX) * p::KP_LSB_MOTION).contains(&kp)
-            || !(0.0..=f64::from(u16::MAX) * p::KD_LSB_MOTION).contains(&kd)
-        {
+    identified_command(id, n, |m| {
+        let scale = m.torque_scale()?;
+        if !(0.0..=scale.kp_max()).contains(&kp) || !(0.0..=scale.kd_max()).contains(&kd) {
             return Err("invalid motion gains".into());
         }
         m.motion_setup(kp, kd)
@@ -341,15 +342,15 @@ pub extern "C" fn yfoc_motion_setup(id: u64, n: i32, kp: f64, kd: f64) -> i32 {
 }
 #[no_mangle]
 pub extern "C" fn yfoc_set_motion(id: u64, n: i32, pos: f64, vel: f64, torque: f64) -> i32 {
-    command(id, n, |m| {
+    identified_command(id, n, |m| {
+        let scale = m.torque_scale()?;
         if !(f64::from(i32::MIN) * p::POS_LSB..=f64::from(i32::MAX) * p::POS_LSB).contains(&pos)
             || !(f64::from(i16::MIN) * p::VEL_LSB..=f64::from(i16::MAX) * p::VEL_LSB).contains(&vel)
-            || !(f64::from(-i16::MAX) * p::TORQUE_LSB..=f64::from(i16::MAX) * p::TORQUE_LSB)
-                .contains(&torque)
+            || !(-scale.torque_max()..=scale.torque_max()).contains(&torque)
         {
             return Err("motion command outside wire range".into());
         }
-        m.send(m.ids().motion, p::pack_motion(pos, vel, torque))
+        m.send(m.ids().motion, p::pack_motion(pos, vel, torque, scale))
     })
 }
 
