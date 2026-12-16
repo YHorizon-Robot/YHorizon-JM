@@ -2,6 +2,7 @@
 #include "board.h"
 #include "cali.h"
 #include "can.h"
+#include "can_protocol.h"
 #include "comm.h"
 #include "commission.h"
 #include "multi_axis.h"
@@ -11,10 +12,17 @@
 #include "node.h"
 #include "pwm.h"
 #include "servo.h"
+#include "watchdog.h"
 
 #if (CFG_FACTORY_TEST != 0U)
 #include "factory.h"
 #endif
+
+/**
+ * @brief 镜像的板卡标识，格式见协议规格 IMAGE_IDENT_MAGIC。烧录工具在镜像中查找它并比对所选板卡。
+ */
+__attribute__((section(".image_ident"), used))
+static const uint32_t s_image_ident[3] = {YP_IMAGE_IDENT_MAGIC, BOARD_ID, ~(uint32_t)BOARD_ID};
 
 int main(void)
 {
@@ -26,7 +34,6 @@ int main(void)
   {
   }
 #else
-  uint32_t last_dbg_ms = 0U;
   uint8_t cali_ok;
 
   Board_Init();
@@ -36,7 +43,7 @@ int main(void)
   Node_Init();
   Can_Init(Node_GetId());
 
-  Dbg_Printf("YHorizon-JM %s\r\n", BOARD_NAME);
+  Dbg_Printf("YFOCV3 %s\r\n", BOARD_NAME);
   Pwm_StartTimer();
   Board_LedSet(1U);
   Commission_Init();
@@ -51,10 +58,11 @@ int main(void)
     Dbg_Printf("run\r\n");
   }
 
+  /** 上电阶段的等待都有上限（编码器 ≤ CFG_ENC_STARTUP_MS），看门狗随主循环开始监督。 */
+  Watchdog_Start();
   for (;;)
   {
-    uint32_t now;
-
+    Watchdog_Service();
     Can_Service();
     Adc_Service();
     Servo_Service();
@@ -62,24 +70,6 @@ int main(void)
     Comm_Process();
     MultiAxis_Service();
     if (!Commission_BlocksDrive() && !MultiAxis_Busy()) { Node_Service(Comm_IsCalibrated()); }
-
-    now = Board_GetTickMs();
-    if ((now - last_dbg_ms) >= CFG_DEBUG_PERIOD_MS)
-    {
-      ServoTelemetry_t tel;
-      last_dbg_ms = now;
-      Servo_GetTelemetry(&tel);
-      Dbg_Printf("m=%d il=%d p=%d v=%d t=%d iq=%d tn=%d tmax=%d vbus=%d\r\n",
-                 (int)tel.ctrl_mode,
-                 (int)tel.inner_loop,
-                 (int)(tel.p_act * 1000.0f),
-                 (int)(tel.v_act * 1000.0f),
-                 (int)(tel.t_ref * 1000.0f),
-                 (int)(tel.iq * 100.0f),
-                 (int)(tel.torque_nm * 1000.0f),
-                 (int)(Cfg_StallTorqueNm(Adc_GetVbusVolts()) * 1000.0f),
-                 (int)(Adc_GetVbusVolts() * 100.0f));
-    }
   }
 #endif
 }

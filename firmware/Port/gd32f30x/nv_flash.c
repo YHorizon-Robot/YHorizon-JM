@@ -1,18 +1,15 @@
 #include "nv_flash.h"
 
+#include "board.h"
 #include "config.h"
 #include "gd32f30x.h"
+#include "nv_layout.h"
 
 #include <string.h>
 
-uint32_t NvFlash_PageAddr(void)
+void NvFlash_ReadSlot(NvArea_t area, uint8_t slot, uint32_t offset, void *dst, uint32_t len)
 {
-  return BOARD_NV_PAGE_ADDR;
-}
-
-void NvFlash_Read(uint32_t addr, void *dst, uint32_t len)
-{
-  const uint8_t *src = (const uint8_t *)addr;
+  const uint8_t *src;
   uint8_t *out = (uint8_t *)dst;
   uint32_t i;
 
@@ -20,6 +17,13 @@ void NvFlash_Read(uint32_t addr, void *dst, uint32_t len)
   {
     return;
   }
+  if ((area > NV_AREA_PROFILE) || (slot > 1U) || (offset > NV_PAGE_BYTES) ||
+      (len > NV_PAGE_BYTES - offset))
+  {
+    memset(dst, 0xFF, len);
+    return;
+  }
+  src = (const uint8_t *)(NvLayout_SlotAddr(area, slot) + offset);
 
   __DSB();
   for (i = 0U; i < len; i++)
@@ -64,21 +68,26 @@ static uint8_t NvFlash_WriteAt(uint32_t addr, const void *data, uint32_t len)
   uint32_t primask;
   const uint32_t nwords = len / 4U;
 
-  if ((data == 0) || (len == 0U) || ((len & 3U) != 0U) || (len > 2048U))
+  if ((data == 0) || (len == 0U) || ((len & 3U) != 0U) || (len > NV_PAGE_BYTES))
   {
     return 0U;
   }
 
   primask = NvFlash_IrqQuiesce();
+  /** 擦写期间中断全部屏蔽、心跳停止；擦除和编程各自有上限，前后直接喂狗。 */
+  Board_WatchdogFeed();
   fmc_unlock();
   if (FMC_READY == fmc_page_erase(addr))
   {
+    Board_WatchdogFeed();
     ok = 1U;
     for (i = 0U; i < nwords; i++)
     {
       uint32_t word;
-      memcpy(&word, (const uint8_t *)data + i * 4U, sizeof(word));
-      if (FMC_READY != fmc_word_program(addr + (i * 4UL), word))
+      /** 首字是魔数，最后写；中途掉电的槽因此读不出有效记录。 */
+      const uint32_t index = (i + 1U == nwords) ? 0U : (i + 1U);
+      memcpy(&word, (const uint8_t *)data + index * 4U, sizeof(word));
+      if (FMC_READY != fmc_word_program(addr + (index * 4UL), word))
       {
         ok = 0U;
         break;
@@ -87,16 +96,13 @@ static uint8_t NvFlash_WriteAt(uint32_t addr, const void *data, uint32_t len)
   }
   fmc_lock();
   __DSB();
+  Board_WatchdogFeed();
   NvFlash_IrqResume(primask);
   return ok;
 }
 
-uint8_t NvFlash_WritePage(const void *data, uint32_t len)
+uint8_t NvFlash_WriteSlot(NvArea_t area, uint8_t slot, const void *data, uint32_t len)
 {
-  return (len <= 64U) ? NvFlash_WriteAt(BOARD_NV_PAGE_ADDR, data, len) : 0U;
-}
-
-uint8_t NvFlash_WriteCommissionPage(uint8_t slot, const void *data, uint32_t len)
-{
-  return (slot < 2U) ? NvFlash_WriteAt(BOARD_NV_PAGE_ADDR - (2U - slot) * 2048U, data, len) : 0U;
+  if ((area > NV_AREA_PROFILE) || (slot > 1U)) { return 0U; }
+  return NvFlash_WriteAt(NvLayout_SlotAddr(area, slot), data, len);
 }

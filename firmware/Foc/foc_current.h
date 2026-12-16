@@ -23,6 +23,8 @@ typedef struct
   float kp;
   float ki;
   float kp_v;
+  /** @brief q 轴比例，V/A。为 0 时与 d 轴共用 kp_v。 */
+  float kp_v_q;
   float ki_v;
   float i_lim;
   float v_lim;

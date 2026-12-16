@@ -12,12 +12,13 @@ static uint8_t s_node_id = 1U;
 
 static void Can_ConfigFilters(uint8_t id)
 {
-  static const uint16_t bases[5] = {
-    CFG_CAN_MOTION_BASE,
-    CFG_CAN_VEL_BASE,
-    CFG_CAN_GAINS_BASE,
-    CFG_CAN_POS_BASE,
-    CFG_CAN_MGMT_BASE
+  static const uint16_t bases[6] = {
+    YP_CAN_MOTION,
+    YP_CAN_VEL,
+    YP_CAN_GAINS,
+    YP_CAN_POS,
+    YP_CAN_MGMT,
+    YP_CAN_IQ_CMD
   };
   can_filter_parameter_struct filter;
   uint32_t i;
@@ -31,7 +32,7 @@ static void Can_ConfigFilters(uint8_t id)
   filter.filter_mask_low = 0x0006U;
   filter.filter_mask_high = (uint16_t)(0x7FFU << 5);
 
-  for (i = 0U; i < 5U; i++)
+  for (i = 0U; i < 6U; i++)
   {
     const uint16_t sid = (uint16_t)(bases[i] + (uint16_t)id);
     filter.filter_number = (uint16_t)i;
@@ -39,11 +40,11 @@ static void Can_ConfigFilters(uint8_t id)
     can_filter_init(&filter);
   }
   /** @brief 节点号 0 的管理帧是广播，只接受 DISABLE。 */
-  filter.filter_number = 5U;
-  filter.filter_list_high = (uint16_t)(CFG_CAN_BROADCAST_ID << 5);
-  can_filter_init(&filter);
   filter.filter_number = 6U;
-  filter.filter_list_high = (uint16_t)(CFG_CAN_SYNC_ID << 5);
+  filter.filter_list_high = (uint16_t)(YP_CAN_BROADCAST << 5);
+  can_filter_init(&filter);
+  filter.filter_number = 7U;
+  filter.filter_list_high = (uint16_t)(YP_CAN_SYNC << 5);
   can_filter_init(&filter);
 }
 
@@ -108,7 +109,7 @@ void Can_ProcessRxIrq(void)
       continue;
     }
 
-    if (rx_msg.rx_sfid == CFG_CAN_SYNC_ID) { MultiAxis_OnSyncIrq(rx_msg.rx_data); continue; }
+    if (rx_msg.rx_sfid == YP_CAN_SYNC) { MultiAxis_OnSyncIrq(rx_msg.rx_data); continue; }
     next = (uint8_t)((s_rx_head + 1U) % CFG_CAN_RX_SLOTS);
     if (next == s_rx_tail)
     {

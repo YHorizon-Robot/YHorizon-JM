@@ -41,42 +41,51 @@ float Foc_VernierIndexRaw(uint16_t raw1, uint16_t raw2)
   float v = (float)CFG_ENC2_DIR * ((float)raw2 * inv_cpr);
 
   v = Foc_VernierWrap01(v - (CFG_ENC2_OFFSET_RAD * (1.0f / FOC_TWO_PI)));
-  /* Meshed gears: v + (N1/N2)*u ≡ n/N2 (mod 1), n = 0..N2-1. */
+  /* For motor position k + u turns and assembly offset b, external mesh
+   * gives N2*v + N1*u = -N1*k + b (mod N2). */
   return Foc_VernierWrap01(v + ((n1 / n2) * u)) * n2;
 }
 
 uint8_t Foc_VernierRawAbs(uint16_t raw1, uint16_t raw2, float *raw_abs_out)
 {
   const float n2 = (float)CFG_VERNIER_TEETH2;
-  float n_f;
-  int32_t n;
+  float phase;
+  int32_t phase_index;
+  int32_t motor_turn;
 
   if (raw_abs_out == 0)
   {
     return 0U;
   }
 
-  n_f = Foc_VernierIndexRaw(raw1, raw2) - s_offset_index;
-  if (n_f < 0.0f)
+  phase = Foc_VernierIndexRaw(raw1, raw2) - s_offset_index;
+  if (phase < 0.0f)
   {
-    n_f += n2;
+    phase += n2;
   }
-  else if (n_f >= n2)
+  else if (phase >= n2)
   {
-    n_f -= n2;
+    phase -= n2;
   }
-  /** n_f 在 [0, N2) 内，取整后可能等于 N2，对应圈号 0。 */
-  n = (int32_t)(n_f + 0.5f);
-  if (fabsf(n_f - (float)n) > CFG_VERNIER_RESIDUE_TOL)
+  /** 相位索引在 [0, N2) 内，取整后可能等于 N2，对应圈号 0。 */
+  phase_index = (int32_t)(phase + 0.5f);
+  if (fabsf(phase - (float)phase_index) > CFG_VERNIER_RESIDUE_TOL)
   {
     return 0U;
   }
-  if (n >= (int32_t)CFG_VERNIER_TEETH2)
+  if (phase_index >= (int32_t)CFG_VERNIER_TEETH2)
   {
-    n = 0;
+    phase_index = 0;
   }
 
-  *raw_abs_out = (((float)n + ((float)raw1 / (float)ENCODER_CPR)) * FOC_TWO_PI);
+  /* With N1 = N2 - 1, the index is k. With N1 = N2 + 1 it is -k mod N2.
+   * Apply this sign only after subtracting the measured sensor offset. */
+#if (CFG_VERNIER_TEETH1 > CFG_VERNIER_TEETH2)
+  motor_turn = (phase_index == 0) ? 0 : FOC_VERNIER_MOTOR_TURNS - phase_index;
+#else
+  motor_turn = phase_index;
+#endif
+  *raw_abs_out = (((float)motor_turn + ((float)raw1 / (float)ENCODER_CPR)) * FOC_TWO_PI);
   return 1U;
 }
 

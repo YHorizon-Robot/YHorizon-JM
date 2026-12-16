@@ -2,6 +2,7 @@
 
 #include "board.h"
 #include "config.h"
+#include "current_zero.h"
 #include "gd32f30x.h"
 #include "ntc.h"
 
@@ -10,8 +11,12 @@ static volatile float s_vbus_v;
 static volatile uint32_t s_vbus_good_ms;
 static volatile uint8_t s_vbus_valid;
 static uint32_t s_last_poll_ms;
-static uint16_t s_ia_offset;
-static uint16_t s_ib_offset;
+static volatile float s_ia_offset;
+static volatile float s_ib_offset;
+static volatile uint16_t s_last_raw_a;
+static volatile uint16_t s_last_raw_b;
+static CurrentZero_t s_zero;
+static uint8_t s_zero_allowed;
 static uint8_t s_current_ready;
 static uint8_t s_temp_present;
 static volatile uint16_t s_temp_raw;
@@ -23,9 +28,9 @@ static uint32_t s_temp_poll_ms;
 #define ADC_TEMP_CHANNEL   ADC_CHANNEL_3
 #define ADC_VBUS_CHANNEL   ADC_CHANNEL_8
 
-static float Adc_RawToAmp(uint16_t raw, uint16_t offset)
+static float Adc_RawToAmp(uint16_t raw, float offset)
 {
-  const float v = ((float)((int32_t)raw - (int32_t)offset) * CFG_ADC_VREF_V)
+  const float v = (((float)raw - offset) * CFG_ADC_VREF_V)
                   / CFG_ADC_FULLSCALE;
   return CFG_CURRENT_SENSE_SIGN * v / (CFG_CSA_GAIN * CFG_SHUNT_OHM);
 }
@@ -188,15 +193,18 @@ static void Adc_CalibrateCurrentOffset(void)
   uint32_t i;
   uint16_t raw_a;
   uint16_t raw_b;
+  const uint32_t samples = 256U;
+  const uint32_t discard = 8U;
 
   s_current_ready = 0U;
 
   adc_external_trigger_source_config(ADC0, ADC_INSERTED_CHANNEL,
                                      ADC0_1_2_EXTTRIG_INSERTED_NONE);
 
-  for (i = 0U; i < CFG_ADC_I_OFFSET_SAMPLES; i++)
+  for (i = 0U; i < samples + discard; i++)
   {
     if ((Adc_PollInsertedOnce(&raw_a, &raw_b) != 0U) &&
+        (i >= discard) &&
         (raw_a >= CFG_ADC_I_OFFSET_MIN) && (raw_a <= CFG_ADC_I_OFFSET_MAX) &&
         (raw_b >= CFG_ADC_I_OFFSET_MIN) && (raw_b <= CFG_ADC_I_OFFSET_MAX))
     {
@@ -208,10 +216,13 @@ static void Adc_CalibrateCurrentOffset(void)
 
   if (n != 0U)
   {
-    s_ia_offset = (uint16_t)(acc_a / n);
-    s_ib_offset = (uint16_t)(acc_b / n);
+    s_ia_offset = (float)acc_a / (float)n;
+    s_ib_offset = (float)acc_b / (float)n;
   }
-  s_current_ready = ((n != 0U) && (n == CFG_ADC_I_OFFSET_SAMPLES)) ? 1U : 0U;
+  s_current_ready = ((n != 0U) && (n == samples)) ? 1U : 0U;
+  s_zero_allowed = 0U;
+  CurrentZero_Init(&s_zero, s_ia_offset, s_ib_offset, CFG_PWM_HZ / 5U,
+                   CFG_ADC_I_OFFSET_MIN, CFG_ADC_I_OFFSET_MAX);
 
   adc_flag_clear(ADC0, ADC_FLAG_EOIC);
   /* O3CPRE reaches TRGO before the channel/bridge output gates. Its PWM1
@@ -344,7 +355,7 @@ uint16_t Adc_GetVbusRaw(void)
   return s_vbus_raw;
 }
 
-void Adc_GetCurrentOffset(uint16_t *ia_offset, uint16_t *ib_offset)
+void Adc_GetCurrentOffset(float *ia_offset, float *ib_offset)
 {
   if (ia_offset != 0)
   {
@@ -356,6 +367,18 @@ void Adc_GetCurrentOffset(uint16_t *ia_offset, uint16_t *ib_offset)
   }
 }
 
+void Adc_SetCurrentZeroTracking(uint8_t allowed)
+{
+  if ((allowed == 0U) && (s_zero_allowed != 0U)) { CurrentZero_Reset(&s_zero); }
+  s_zero_allowed = allowed;
+}
+
+uint8_t Adc_CurrentZeroReady(void)
+{
+  return s_current_ready && s_zero_allowed && s_zero.ready &&
+         (TIMER_CCHP(TIMER0) & TIMER_CCHP_POEN) == 0U;
+}
+
 uint8_t Adc_ReadPhaseCurrents(float *ia_a, float *ib_a)
 {
   uint16_t raw_a;
@@ -363,14 +386,17 @@ uint8_t Adc_ReadPhaseCurrents(float *ia_a, float *ib_a)
 
   if ((ia_a == 0) || (ib_a == 0))
   {
+    CurrentZero_Reset(&s_zero);
     return 2U;
   }
   if (s_current_ready == 0U)
   {
+    CurrentZero_Reset(&s_zero);
     return 2U;
   }
   if (RESET == adc_flag_get(ADC0, ADC_FLAG_EOIC))
   {
+    CurrentZero_Reset(&s_zero);
     return 0U;
   }
 
@@ -380,11 +406,36 @@ uint8_t Adc_ReadPhaseCurrents(float *ia_a, float *ib_a)
   if ((raw_a < CFG_ADC_I_RAW_MIN) || (raw_a > CFG_ADC_I_RAW_MAX) ||
       (raw_b < CFG_ADC_I_RAW_MIN) || (raw_b > CFG_ADC_I_RAW_MAX))
   {
+    CurrentZero_Reset(&s_zero);
     return 2U;
   }
+  /* Keep the existing ADC0 two-rank sequence and EOIC consumption unchanged.
+     POEN independently vetoes learning, even if the caller grants permission
+     incorrectly. Statistics run only while the bridge is disabled; ADC1 is
+     reserved for NTC and is not part of a simultaneous-current sampling pair. */
+  if (s_zero_allowed)
+    (void)CurrentZero_Observe(&s_zero, (TIMER_CCHP(TIMER0) & TIMER_CCHP_POEN) == 0U,
+                             1U, raw_a, raw_b, &s_ia_offset, &s_ib_offset);
+  s_last_raw_a = raw_a;
+  s_last_raw_b = raw_b;
   *ia_a = Adc_RawToAmp(raw_a, s_ia_offset);
   *ib_a = Adc_RawToAmp(raw_b, s_ib_offset);
   return 1U;
+}
+
+void Adc_GetLastPhaseRaw(uint16_t *ia_raw, uint16_t *ib_raw)
+{
+  if (ia_raw != 0) { *ia_raw = s_last_raw_a; }
+  if (ib_raw != 0) { *ib_raw = s_last_raw_b; }
+}
+
+void Adc_SetCurrentOffset(float ia_offset, float ib_offset)
+{
+  if (!isfinite(ia_offset) || !isfinite(ib_offset)) { return; }
+  s_ia_offset = ia_offset;
+  s_ib_offset = ib_offset;
+  CurrentZero_Init(&s_zero, ia_offset, ib_offset, CFG_PWM_HZ / 5U,
+                   CFG_ADC_I_OFFSET_MIN, CFG_ADC_I_OFFSET_MAX);
 }
 
 uint8_t Adc_CurrentSenseReady(void)

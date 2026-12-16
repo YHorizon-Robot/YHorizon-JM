@@ -40,7 +40,8 @@ uint8_t CaliNv_SaveUserGains(uint8_t node_id,
                              uint16_t pos_kp_raw,
                              uint16_t pos_ki_raw,
                              uint16_t pos_kd_raw);
-uint8_t CaliNv_SaveMtZero(float mt_zero_rad);
+/** A valid node ID permits creating the metadata page after initial calibration. */
+uint8_t CaliNv_SaveMtZero(float mt_zero_rad, uint8_t node_if_missing);
 
 #ifdef __cplusplus
 }

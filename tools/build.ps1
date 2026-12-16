@@ -1,11 +1,15 @@
 # Build YHorizon-JM firmware on Windows (CLion cmake/ninja, CubeIDE ARM GCC).
-# Usage: .\tools\build.ps1 [-Preset gd32f303|gd32f303-debug|gd32f303-factory]
+# Usage: .\tools\build.ps1 [-Preset YH_JM]
 # Run .\tools\setup-env.ps1 first on a new machine.
 
 [CmdletBinding()]
 param(
-    [ValidateSet('gd32f303', 'gd32f303-debug', 'gd32f303-factory')]
-    [string]$Preset = 'gd32f303'
+    [ValidateSet(
+        'YH_JM', 'YH_JM-debug', 'YH_JM-factory',
+        'YH-JM-6006', 'YH-JM-6012', 'YH-JM-4310',
+        'YH_JM2', 'YH_JM2-debug', 'YH_JM2-factory'
+    )]
+    [string]$Preset = 'YH_JM'
 )
 
 $ErrorActionPreference = 'Stop'

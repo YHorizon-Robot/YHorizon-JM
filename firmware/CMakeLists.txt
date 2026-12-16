@@ -24,8 +24,8 @@ set(CMAKE_C_FLAGS_RELWITHDEBINFO "-O2 -g3 -DNDEBUG" CACHE STRING "RelWithDebInfo
 set(YFOC_BOARD "YH_JM" CACHE STRING "Board directory under Boards/")
 set(YFOC_FACTORY_TEST OFF CACHE BOOL "Build the factory self-test instead of the servo")
 
-if(NOT YFOC_BOARD STREQUAL "YH_JM")
-    message(FATAL_ERROR "This repository only builds YH_JM (got '${YFOC_BOARD}')")
+if(YFOC_BOARD STREQUAL "YH_ESC_G4")
+    message(FATAL_ERROR "This repository does not include YH_ESC_G4")
 endif()
 
 set(YFOC_BOARD_DIR "${CMAKE_CURRENT_SOURCE_DIR}/Boards/${YFOC_BOARD}")
@@ -50,9 +50,13 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
 
     App/main.c
     App/servo.c
+    App/protect.c
+    App/watchdog.c
     App/cali.c
     App/cali_nv.c
     App/commission.c
+    App/pipeline.c
+    App/profile_image.c
     App/multi_axis.c
     App/comm.c
     App/node.c
@@ -87,6 +91,7 @@ set_source_files_properties(
     Foc/foc_vernier.c
     Foc/foc_current.c
     App/servo.c
+    App/protect.c
     PROPERTIES
         COMPILE_OPTIONS "$<$<CONFIG:Release,RelWithDebInfo>:-O3;-fno-math-errno;-fno-trapping-math>"
 )

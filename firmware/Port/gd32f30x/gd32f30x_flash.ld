@@ -27,11 +27,11 @@
 
 /* memory map
  * GD32F303CCT6: 256 KB Flash, 48 KB SRAM.
- * Last three 2 KB pages reserved for commissioning A/B and legacy calibration.
+ * Last four 2 KB pages hold the A/B parameter and calibration slots (Hw/include/nv_layout.h).
  */
 MEMORY
 {
-  FLASH    (rx): ORIGIN = 0x08000000, LENGTH = 250K
+  FLASH    (rx): ORIGIN = 0x08000000, LENGTH = 248K
   RAM      (xrw): ORIGIN = 0x20000000, LENGTH = 48K
 }
 
@@ -39,7 +39,11 @@ ENTRY(Reset_Handler)
 
 SECTIONS
 {
-  __stack_size = DEFINED(__stack_size) ? __stack_size : 2K;
+  /**
+   * @brief 栈顶在 RAM 末尾，.bss 之后的空间都归栈。__stack_size 只是链接期下限：
+   *        保存参数页的路径在中断嵌套下实测用到 3 KB 以上。
+   */
+  __stack_size = DEFINED(__stack_size) ? __stack_size : 6K;
   __heap_size = DEFINED(__heap_size) ? __heap_size : 1K;
 
   /* ISR vectors */
@@ -61,6 +65,7 @@ SECTIONS
     *(.glue_7)
     *(.glue_7t)
     *(.eh_frame)
+    KEEP (*(.image_ident))
     KEEP (*(.init))
     KEEP (*(.fini))
     . = ALIGN(4);
@@ -152,7 +157,7 @@ SECTIONS
   } > RAM
 
   /* heap and stack space */
-  .heap_stack :
+  .heap_stack (NOLOAD) :
   {
     . = ALIGN(8);
     PROVIDE ( end = _ebss );
@@ -160,9 +165,9 @@ SECTIONS
     . = . + __heap_size;
     PROVIDE( _heap_end = . );
     . = . + __stack_size;
-    PROVIDE( _sp = . ); 
     . = ALIGN(8);
   } > RAM
+  PROVIDE( _sp = ORIGIN(RAM) + LENGTH(RAM) );
 }
 
 /* input sections */

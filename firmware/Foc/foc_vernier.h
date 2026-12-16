@@ -8,6 +8,16 @@
 extern "C" {
 #endif
 
+#if (BOARD_HAS_ENCODER2 != 0U)
+#if (CFG_VERNIER_TEETH1 < 1U) || (CFG_VERNIER_TEETH1 > 255U) || \
+    (CFG_VERNIER_TEETH2 < 1U) || (CFG_VERNIER_TEETH2 > 255U)
+#error "Vernier tooth counts must fit nonzero 8-bit commissioning fields"
+#elif (CFG_VERNIER_TEETH1 + 1U != CFG_VERNIER_TEETH2) && \
+      (CFG_VERNIER_TEETH2 + 1U != CFG_VERNIER_TEETH1)
+#error "Vernier decoding requires externally meshed gears differing by one tooth"
+#endif
+#endif
+
 #define FOC_VERNIER_MOTOR_TURNS   ((int32_t)CFG_VERNIER_TEETH2)
 
 /**
@@ -27,15 +37,15 @@ void Foc_VernierSetOffset(float offset_index);
 float Foc_VernierGetOffset(void);
 
 /**
- * @brief  计算未扣除零偏的圈号实数值，供校准测量零偏使用。
+ * @brief  计算未扣除零偏的游标相位索引，供校准测量零偏使用。
  * @param[in] raw1  电机端单圈计数。
  * @param[in] raw2  第二编码器单圈计数。
- * @return 圈号，范围 [0, N2)，理想情况下是整数。
+ * @return 相位索引，范围 [0, N2)，理想值为 -N1 × 电机整圈数（模 N2）。
  */
 float Foc_VernierIndexRaw(uint16_t raw1, uint16_t raw2);
 
 /**
- * @brief  Recover the motor-shaft absolute angle from a 30/31 vernier pair.
+ * @brief  Recover the motor-shaft absolute angle from external gears differing by one tooth.
  * @param[in]  raw1         Motor-end single-turn code.
  * @param[in]  raw2         Aux-gear single-turn code.
  * @param[out] raw_abs_out  Motor absolute angle in the sensor frame, [0, 2π N2).

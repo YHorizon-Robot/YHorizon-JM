@@ -1,10 +1,12 @@
 #include "board.h"
+#include "bridge_kill.h"
 #include "can.h"
 #include "clock_diag.h"
 #include "config.h"
 #include "foc_math.h"
 #include "pwm.h"
 #include "servo.h"
+#include "watchdog.h"
 #include "gd32f30x.h"
 #include "SEGGER_RTT.h"
 
@@ -23,34 +25,40 @@ void NMI_Handler(void)
   }
 }
 
-void HardFault_Handler(void)
+/**
+ * @brief 不可恢复的异常：先关桥，再停在这里等看门狗复位。
+ *
+ * 关桥只写寄存器，放在第一句。看门狗未启动（上电初始化期间）时停住不复位，便于调试器查看。
+ */
+static inline __attribute__((always_inline)) void Fault_Halt(void)
 {
-  SEGGER_RTT_Init();
-  SEGGER_RTT_WriteString(0, "HARDFAULT\r\n");
+  Bridge_Kill();
   while (1)
   {
   }
+}
+
+void HardFault_Handler(void)
+{
+  Bridge_Kill();
+  SEGGER_RTT_Init();
+  SEGGER_RTT_WriteString(0, "HARDFAULT\r\n");
+  Fault_Halt();
 }
 
 void MemManage_Handler(void)
 {
-  while (1)
-  {
-  }
+  Fault_Halt();
 }
 
 void BusFault_Handler(void)
 {
-  while (1)
-  {
-  }
+  Fault_Halt();
 }
 
 void UsageFault_Handler(void)
 {
-  while (1)
-  {
-  }
+  Fault_Halt();
 }
 
 void SVC_Handler(void)
@@ -91,6 +99,7 @@ void TIMER0_UP_IRQHandler(void)
   if (SET == timer_interrupt_flag_get(TIMER0, TIMER_INT_FLAG_UP))
   {
     timer_interrupt_flag_clear(TIMER0, TIMER_INT_FLAG_UP);
+    Watchdog_BeatPwm();
 #if CFG_CURRENT_EARLY_PWM
     if (s_current_handled)
     {
@@ -115,6 +124,7 @@ void TIMER5_IRQHandler(void)
   if (SET == timer_interrupt_flag_get(TIMER5, TIMER_INT_FLAG_UP))
   {
     timer_interrupt_flag_clear(TIMER5, TIMER_INT_FLAG_UP);
+    Watchdog_BeatCtrl();
     Servo_OnCtrlIsr();
   }
 }

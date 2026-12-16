@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Build YHorizon-JM firmware on Ubuntu (CMake + Ninja + ARM GCC).
-# Usage: ./tools/build.sh [--preset gd32f303|gd32f303-debug|gd32f303-factory]
+# Usage: ./tools/build.sh [--preset YH_JM|YH_JM-debug|YH_JM-factory|YH-JM-6006|YH-JM-6012|YH-JM-4310|YH_JM2|YH_JM2-debug|YH_JM2-factory]
 # Run ./tools/setup-env.sh first on a new machine.
 
 set -euo pipefail
 
-PRESET="gd32f303"
+PRESET="YH_JM"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -13,7 +13,7 @@ while [[ $# -gt 0 ]]; do
             PRESET="${2:-}"
             shift 2
             ;;
-        gd32f303|gd32f303-debug|gd32f303-factory)
+        YH_JM|YH_JM-debug|YH_JM-factory|YH-JM-6006|YH-JM-6012|YH-JM-4310|YH_JM2|YH_JM2-debug|YH_JM2-factory)
             PRESET="$1"
             shift
             ;;
@@ -23,14 +23,14 @@ while [[ $# -gt 0 ]]; do
             ;;
         *)
             echo "unknown argument: $1" >&2
-            echo "usage: $0 [--preset gd32f303|gd32f303-debug|gd32f303-factory]" >&2
+            echo "usage: $0 [--preset YH_JM|YH-JM-6006|YH-JM-6012|YH-JM-4310|YH_JM2|...]" >&2
             exit 1
             ;;
     esac
 done
 
 case "${PRESET}" in
-    gd32f303|gd32f303-debug|gd32f303-factory) ;;
+    YH_JM|YH_JM-debug|YH_JM-factory|YH-JM-6006|YH-JM-6012|YH-JM-4310|YH_JM2|YH_JM2-debug|YH_JM2-factory) ;;
     *)
         echo "unsupported preset: ${PRESET}" >&2
         exit 1

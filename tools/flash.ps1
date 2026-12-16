@@ -4,11 +4,21 @@
 # Usage:
 #   .\tools\flash.ps1
 #   .\tools\flash.ps1 -BuildBeforeFlash
-#   .\tools\flash.ps1 -Preset gd32f303-debug
+#   .\tools\flash.ps1 -Preset YH_JM-debug
+#   .\tools\flash.ps1 -Preset YH-JM-6012 -Erase
+#
+# -Erase wipes the whole 256 KB main flash (including the last four 2 KB pages:
+# calibration, node id, mechanical zero) by address, then programs.
+# stm32f1x turns one erase of every sector into mass_erase and waits 100 ms.
+# GD32F303 chip erase outlives that. Split the range so it stays page erase.
 
 param(
-    [ValidateSet('gd32f303', 'gd32f303-debug', 'gd32f303-factory')]
-    [string]$Preset = 'gd32f303',
+    [ValidateSet(
+        'YH_JM', 'YH_JM-debug', 'YH_JM-factory',
+        'YH-JM-6006', 'YH-JM-6012', 'YH-JM-4310',
+        'YH_JM2', 'YH_JM2-debug', 'YH_JM2-factory'
+    )]
+    [string]$Preset = 'YH_JM',
 
     [string]$ElfFile = '',
     [string]$OpenOcdExe = '',
@@ -17,7 +27,8 @@ param(
 
     [Alias('Build')]
     [switch]$BuildBeforeFlash,
-    [switch]$NoResetRun
+    [switch]$NoResetRun,
+    [switch]$Erase
 )
 
 $ErrorActionPreference = 'Stop'
@@ -91,13 +102,59 @@ if (-not (Test-Path -LiteralPath $ElfFile)) {
 $resolvedElf = (Resolve-Path -LiteralPath $ElfFile).Path
 $elfForOpenOcd = $resolvedElf.Replace('\', '/')
 
-# Program with page-erase as needed, then verify and reset.
-# Do not stm32f1x mass_erase.
+# GD32F303CCT6 is 256 KB. The image linker region stops before the last four
+# 2 KB pages, so plain "program" leaves them untouched.
+$flashLength = '0x40000'
+
 $commands = @(
     'tcl port disabled',
     'gdb port disabled'
 )
-if ($NoResetRun) {
+# The sequence is a cfg file, not -c. xPack/MinGW OpenOCD splits -c on
+# embedded quotes, so the space in "ERASE FAILED:" becomes argv "FAILED:".
+$eraseCfg = $null
+if ($Erase) {
+    $eraseCfg = Join-Path ([System.IO.Path]::GetTempPath()) ("yhjm-flash-" + [guid]::NewGuid().ToString('n') + '.cfg')
+    $flashBytes = [Convert]::ToInt32($flashLength, 16)
+    $eraseSpans = @(@{ Addr = 0x08000000; Len = $flashBytes })
+    if (-not $hasGd32) {
+        $half = [int]($flashBytes / 2)
+        $half -= ($half % 2048)
+        $eraseSpans = @(
+            @{ Addr = 0x08000000; Len = $half },
+            @{ Addr = (0x08000000 + $half); Len = ($flashBytes - $half) }
+        )
+    }
+    $eraseLines = @(
+        'init',
+        'reset init'
+    )
+    foreach ($span in $eraseSpans) {
+        $spanAddr = '0x{0:X8}' -f $span.Addr
+        $spanLen = '0x{0:X}' -f $span.Len
+        $eraseLines += @(
+            "if {[catch {flash erase_address $spanAddr $spanLen} msg]} {",
+            '    echo "ERASE FAILED: $msg"',
+            '    shutdown error',
+            '}'
+        )
+    }
+    $eraseLines += @(
+        "if {[catch {flash write_image erase `"$elfForOpenOcd`"} msg]} {",
+        '    echo "WRITE FAILED: $msg"',
+        '    shutdown error',
+        '}',
+        "if {[catch {verify_image `"$elfForOpenOcd`"} msg]} {",
+        '    echo "VERIFY FAILED: $msg"',
+        '    shutdown error',
+        '}'
+    )
+    if (-not $NoResetRun) {
+        $eraseLines += 'reset run'
+    }
+    $eraseLines += 'shutdown'
+    Set-Content -LiteralPath $eraseCfg -Value $eraseLines -Encoding Ascii
+} elseif ($NoResetRun) {
     $commands += "program `"$elfForOpenOcd`" verify exit"
 } else {
     $commands += "program `"$elfForOpenOcd`" verify reset exit"
@@ -110,15 +167,26 @@ $ocdArgs = @(
 foreach ($command in $commands) {
     $ocdArgs += @('-c', $command)
 }
+if ($eraseCfg) {
+    $ocdArgs += @('-f', $eraseCfg)
+}
 
 Write-Host "Preset: $Preset"
 Write-Host "ELF: $resolvedElf"
 Write-Host "OpenOCD: $OpenOcdExe"
-if ($hasGd32) {
-    Write-Host "Flash: gd32f30x program+verify (no mass_erase)"
+if ($Erase) {
+    Write-Host "Flash: erase 0x08000000+$flashLength (calibration pages included), then program+verify"
+} elseif ($hasGd32) {
+    Write-Host "Flash: gd32f30x program+verify (image pages only)"
 } else {
-    Write-Host "Flash: stm32f1x fallback 256 KB program+verify (no mass_erase)"
+    Write-Host "Flash: stm32f1x fallback program+verify (image pages only)"
 }
 
-Invoke-Native -Exe $OpenOcdExe -Arguments $ocdArgs
-Write-Host "OK: flashed $resolvedElf"
+try {
+    Invoke-Native -Exe $OpenOcdExe -Arguments $ocdArgs
+    Write-Host "OK: flashed $resolvedElf"
+} finally {
+    if ($eraseCfg -and (Test-Path -LiteralPath $eraseCfg)) {
+        Remove-Item -LiteralPath $eraseCfg -Force
+    }
+}

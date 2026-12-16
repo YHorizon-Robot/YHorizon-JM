@@ -39,6 +39,17 @@ void Board_IrqUnlock(uint32_t primask);
  */
 void Board_SystemReset(void);
 
+/**
+ * @brief  启动独立看门狗，启动后不能停止。调试器暂停内核时看门狗冻结。
+ * @param  min_timeout_ms 最短超时，ms。按内部低速振荡器频率上限换算，实际超时只会更长。
+ */
+void Board_WatchdogStart(uint32_t min_timeout_ms);
+
+/**
+ * @brief  喂狗。未启动时无作用。
+ */
+void Board_WatchdogFeed(void);
+
 #ifdef __cplusplus
 }
 #endif

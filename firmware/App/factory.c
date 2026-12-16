@@ -384,10 +384,12 @@ static uint8_t Factory_CheckVbus(void)
 
 static void Factory_CheckOffset(void)
 {
-  uint16_t ia_off;
-  uint16_t ib_off;
+  float ia_count;
+  float ib_count;
 
-  Adc_GetCurrentOffset(&ia_off, &ib_off);
+  Adc_GetCurrentOffset(&ia_count, &ib_count);
+  const uint16_t ia_off = (uint16_t)roundf(ia_count);
+  const uint16_t ib_off = (uint16_t)roundf(ib_count);
   Dbg_Printf("ioff ia=%u ib=%u\r\n", (unsigned)ia_off, (unsigned)ib_off);
   if ((ia_off < CFG_FACTORY_IOFF_MIN) || (ia_off > CFG_FACTORY_IOFF_MAX) ||
       (ib_off < CFG_FACTORY_IOFF_MIN) || (ib_off > CFG_FACTORY_IOFF_MAX))
@@ -706,7 +708,7 @@ void Factory_Run(void)
 
   Board_Init();
   Dbg_Init();
-  Dbg_Printf("\r\n==== YHorizon-JM factory ====\r\n");
+  Dbg_Printf("\r\n==== YFOCV3 factory ====\r\n");
   Dbg_Printf("openloop Vd centi-pu=%d (100 = 1.00*Vbus), two MT6701\r\n",
              Factory_Centi(CFG_FACTORY_DRAG_V));
 

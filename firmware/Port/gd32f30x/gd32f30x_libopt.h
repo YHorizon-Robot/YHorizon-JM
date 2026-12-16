@@ -6,6 +6,7 @@
 #include "gd32f30x_can.h"
 #include "gd32f30x_dbg.h"
 #include "gd32f30x_fmc.h"
+#include "gd32f30x_fwdgt.h"
 #include "gd32f30x_gpio.h"
 #include "gd32f30x_misc.h"
 #include "gd32f30x_pmu.h"

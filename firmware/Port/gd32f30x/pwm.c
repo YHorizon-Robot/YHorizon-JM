@@ -12,10 +12,6 @@
 
 static uint32_t s_deferred[3];
 static uint8_t s_deferred_valid;
-volatile uint32_t g_pwm_early_updates;
-volatile uint32_t g_pwm_deferred_updates;
-volatile uint32_t g_pwm_deferred_applied;
-volatile uint32_t g_pwm_early_min_ticks = UINT32_MAX;
 #endif
 
 static uint32_t Pwm_DutyToCompare(float duty)
@@ -102,8 +98,6 @@ void Pwm_ApplyDutyEarly(float duty_a, float duty_b, float duty_c)
     TIMER_CH1CV(TIMER0) = b;
     TIMER_CH2CV(TIMER0) = c;
     __set_PRIMASK(primask);
-    g_pwm_early_updates++;
-    if (remaining < g_pwm_early_min_ticks) { g_pwm_early_min_ticks = remaining; }
     return;
   }
   __set_PRIMASK(primask);
@@ -111,7 +105,6 @@ void Pwm_ApplyDutyEarly(float duty_a, float duty_b, float duty_c)
   s_deferred[1] = b;
   s_deferred[2] = c;
   s_deferred_valid = 1U;
-  g_pwm_deferred_updates++;
 }
 
 void Pwm_ApplyDeferredDuty(void)
@@ -122,7 +115,6 @@ void Pwm_ApplyDeferredDuty(void)
   TIMER_CH0CV(TIMER0) = s_deferred[0];
   TIMER_CH1CV(TIMER0) = s_deferred[1];
   TIMER_CH2CV(TIMER0) = s_deferred[2];
-  g_pwm_deferred_applied++;
 }
 #endif
 
@@ -131,4 +123,9 @@ void CtrlTimer_Start(void)
   timer_interrupt_flag_clear(TIMER5, TIMER_INT_FLAG_UP);
   timer_interrupt_enable(TIMER5, TIMER_INT_UP);
   timer_enable(TIMER5);
+}
+
+uint8_t CtrlTimer_IsRunning(void)
+{
+  return ((TIMER_CTL0(TIMER5) & TIMER_CTL0_CEN) != 0U) ? 1U : 0U;
 }

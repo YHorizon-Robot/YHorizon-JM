@@ -2,7 +2,7 @@
     "version": 3,
     "configurePresets": [
         {
-            "name": "gd32f303",
+            "name": "YH_JM",
             "displayName": "YH_JM GD32F303",
             "generator": "Ninja",
             "binaryDir": "${sourceDir}/build/${presetName}",
@@ -14,34 +14,71 @@
             }
         },
         {
-            "name": "gd32f303-debug",
+            "name": "YH_JM-debug",
             "displayName": "YH_JM GD32F303 (Debug)",
-            "inherits": "gd32f303",
+            "inherits": "YH_JM",
             "cacheVariables": {
                 "CMAKE_BUILD_TYPE": "Debug"
             }
         },
         {
-            "name": "gd32f303-factory",
+            "name": "YH_JM-factory",
             "displayName": "YH_JM factory test",
-            "inherits": "gd32f303",
+            "inherits": "YH_JM",
+            "cacheVariables": {
+                "YFOC_FACTORY_TEST": "ON"
+            }
+        },
+        {
+            "name": "YH-JM-6006",
+            "inherits": "YH_JM",
+            "cacheVariables": { "YFOC_BOARD": "YH-JM-6006" }
+        },
+        {
+            "name": "YH-JM-6012",
+            "inherits": "YH_JM",
+            "cacheVariables": { "YFOC_BOARD": "YH-JM-6012" }
+        },
+        {
+            "name": "YH-JM-4310",
+            "inherits": "YH_JM",
+            "cacheVariables": { "YFOC_BOARD": "YH-JM-4310" }
+        },
+        {
+            "name": "YH_JM2",
+            "displayName": "YH_JM2 GD32F303",
+            "inherits": "YH_JM",
+            "cacheVariables": {
+                "YFOC_BOARD": "YH_JM2",
+                "YFOC_FACTORY_TEST": "OFF"
+            }
+        },
+        {
+            "name": "YH_JM2-debug",
+            "displayName": "YH_JM2 GD32F303 (Debug)",
+            "inherits": "YH_JM2",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Debug"
+            }
+        },
+        {
+            "name": "YH_JM2-factory",
+            "displayName": "YH_JM2 factory test",
+            "inherits": "YH_JM2",
             "cacheVariables": {
                 "YFOC_FACTORY_TEST": "ON"
             }
         }
     ],
     "buildPresets": [
-        {
-            "name": "gd32f303",
-            "configurePreset": "gd32f303"
-        },
-        {
-            "name": "gd32f303-debug",
-            "configurePreset": "gd32f303-debug"
-        },
-        {
-            "name": "gd32f303-factory",
-            "configurePreset": "gd32f303-factory"
-        }
+        { "name": "YH_JM", "configurePreset": "YH_JM" },
+        { "name": "YH_JM-debug", "configurePreset": "YH_JM-debug" },
+        { "name": "YH_JM-factory", "configurePreset": "YH_JM-factory" },
+        { "name": "YH-JM-6006", "configurePreset": "YH-JM-6006" },
+        { "name": "YH-JM-6012", "configurePreset": "YH-JM-6012" },
+        { "name": "YH-JM-4310", "configurePreset": "YH-JM-4310" },
+        { "name": "YH_JM2", "configurePreset": "YH_JM2" },
+        { "name": "YH_JM2-debug", "configurePreset": "YH_JM2-debug" },
+        { "name": "YH_JM2-factory", "configurePreset": "YH_JM2-factory" }
     ]
 }

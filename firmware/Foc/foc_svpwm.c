@@ -1,12 +1,13 @@
 #include "foc_svpwm.h"
 #include "foc_math.h"
+#include "foc_section.h"
 
 static float Foc_SvmClamp01f(float in)
 {
   return Foc_Clamp(in, 0.0f, 1.0f);
 }
 
-void Foc_SvpwmOffsetOptimized(float u_alpha,
+YFOC_CCM void Foc_SvpwmOffsetOptimized(float u_alpha,
                               float u_beta,
                               float *duty_a,
                               float *duty_b,

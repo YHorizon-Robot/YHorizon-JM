@@ -1,5 +1,7 @@
 #include "foc_math.h"
 
+#include "foc_section.h"
+
 #include <math.h>
 
 #define FOC_COS_LUT_N        (256U)
@@ -36,6 +38,10 @@ static float Foc_WrapUnit(float turns)
 
 float Foc_Clamp(float in, float min_v, float max_v)
 {
+  if (isnan(in))
+  {
+    in = 0.0f;
+  }
   if (in < min_v)
   {
     return min_v;
@@ -90,7 +96,7 @@ float Foc_ApplyEncoderDirToMechVelocity(float vel_mech_rad_s, int8_t encoder_dir
   return vel_mech_rad_s * (float)encoder_dir;
 }
 
-Foc_AlphaBeta_t Foc_Clarke(float ia, float ib)
+YFOC_CCM Foc_AlphaBeta_t Foc_Clarke(float ia, float ib)
 {
   Foc_AlphaBeta_t ab;
 
@@ -99,7 +105,7 @@ Foc_AlphaBeta_t Foc_Clarke(float ia, float ib)
   return ab;
 }
 
-Foc_Dq_t Foc_Park(Foc_AlphaBeta_t ab, float electrical_angle_rad)
+YFOC_CCM Foc_Dq_t Foc_Park(Foc_AlphaBeta_t ab, float electrical_angle_rad)
 {
   float sin_theta;
   float cos_theta;
@@ -111,7 +117,7 @@ Foc_Dq_t Foc_Park(Foc_AlphaBeta_t ab, float electrical_angle_rad)
   return dq;
 }
 
-Foc_AlphaBeta_t Foc_InversePark(Foc_Dq_t dq, float electrical_angle_rad)
+YFOC_CCM Foc_AlphaBeta_t Foc_InversePark(Foc_Dq_t dq, float electrical_angle_rad)
 {
   float sin_theta;
   float cos_theta;
@@ -125,7 +131,7 @@ Foc_AlphaBeta_t Foc_InversePark(Foc_Dq_t dq, float electrical_angle_rad)
   return alpha_beta;
 }
 
-void Foc_LimitDQ(float max_v, float *d_v, float *q_v)
+YFOC_CCM void Foc_LimitDQ(float max_v, float *d_v, float *q_v)
 {
   const float max_v_sq = max_v * max_v;
   const float norm_sq = (*d_v) * (*d_v) + (*q_v) * (*q_v);
@@ -143,7 +149,7 @@ void Foc_LimitDQ(float max_v, float *d_v, float *q_v)
   }
 }
 
-void Foc_SinCos(float angle_rad, float *sin_out, float *cos_out)
+YFOC_CCM void Foc_SinCos(float angle_rad, float *sin_out, float *cos_out)
 {
   const float scale = (float)FOC_COS_LUT_N * FOC_INV_TWO_PI;
   float x;

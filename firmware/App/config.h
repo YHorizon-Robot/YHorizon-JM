@@ -9,6 +9,19 @@ extern "C" {
 #define CFG_ENCODER_KTH7812         (1U)
 
 #include "board_config.h"
+#include "can_protocol.h"
+
+/**
+ * @brief 在编译期检查由浮点常量推导出的整数条件。
+ *
+ * C11 不把浮点运算后再转整数算作整数常量表达式；GCC 能折叠，`__extension__` 只关掉对应的 pedantic 警告。
+ */
+#define CFG_STATIC_ASSERT(cond, msg) __extension__ _Static_assert((cond), msg)
+
+/* Untagged calibration and commissioning records belong to the original profiles. */
+#ifndef CFG_MOTOR_MODEL
+#define CFG_MOTOR_MODEL             (0U)
+#endif
 
 #define CFG_NODE_ID                 (1U)
 #define CFG_NODE_ID_MIN             (1U)
@@ -32,6 +45,25 @@ extern "C" {
 #ifndef CFG_MOTOR_KT_NM_A
 #define CFG_MOTOR_KT_NM_A           (0.0f)
 #endif
+/**
+ * @brief 关节电机额定相电流峰值，单位 A。校准锁轴取其中的 25%。
+ *        各板按 24 V 和相电阻覆盖，未单独给出时用 3 A。
+ */
+#ifndef CFG_MOTOR_RATED_A
+#define CFG_MOTOR_RATED_A           (3.0f)
+#endif
+/**
+ * @brief 电机轴额定转速，单位 rad/s。校准流水线的超速保护取它的 1.6 倍。
+ *        各板按 Kt 和母线电压估算，未单独给出时用 40。
+ */
+#ifndef CFG_MOTOR_RATED_RAD_S
+#define CFG_MOTOR_RATED_RAD_S       (40.0f)
+#endif
+/** @brief 1 kHz 电流环在现有电机上的 Kp、Ki 大约是 0.7～15 和 1000～33000。上限留约一倍。 */
+#define CFG_CUR_KP_MAX              (40.0f)
+#define CFG_CUR_KI_MAX              (80000.0f)
+CFG_STATIC_ASSERT(CFG_CUR_KP_MAX / YP_CUR_KP_LSB <= YP_U16_MAX, "current Kp max exceeds its CAN field");
+CFG_STATIC_ASSERT(CFG_CUR_KI_MAX / YP_CUR_KI_LSB <= YP_U16_MAX, "current Ki max exceeds its CAN field");
 #ifndef CFG_VBUS_NOMINAL_V
 #define CFG_VBUS_NOMINAL_V          (24.0f)
 #endif
@@ -67,7 +99,6 @@ extern "C" {
 #define CFG_GEAR_RATIO              (8.0f)
 #endif
 #define CFG_GEAR_RATIO_INV          (1.0f / CFG_GEAR_RATIO)
-#define CFG_MULTI_TURN_ZERO_RAD     (0.0f)
 /** @} */
 
 #ifndef CFG_HXTAL_HZ
@@ -97,21 +128,116 @@ extern "C" {
 #define CFG_V_LIMIT                 (0.45f)
 #define CFG_V_SLEW_PU_S             (100.0f)
 #define CFG_VEL_LPF_HZ              (500.0f)
+#ifndef CFG_CONTROL_VELOCITY_LPF_HZ
+#define CFG_CONTROL_VELOCITY_LPF_HZ (0.0f)
+#endif
+#ifndef CFG_CONTROL_VELOCITY_LPF_ORDER
+#define CFG_CONTROL_VELOCITY_LPF_ORDER (2U)
+#endif
 
-#define CFG_INNER_LOOP_VOLTAGE      (0U)
-#define CFG_INNER_LOOP_CURRENT      (1U)
 #if (BOARD_CURRENT_CONTROL_SUPPORTED != 0U)
-#define CFG_INNER_LOOP              CFG_INNER_LOOP_CURRENT
+#define CFG_INNER_LOOP              YP_INNER_LOOP_CURRENT
 #else
-#define CFG_INNER_LOOP              CFG_INNER_LOOP_VOLTAGE
+#define CFG_INNER_LOOP              YP_INNER_LOOP_VOLTAGE
 #endif
 #define CFG_SHUNT_OHM               (0.001f)
 #define CFG_CSA_GAIN                (20.0f)
 /**
- * @brief 三块板共用的指令电流上限和过流阈值。
- *        连续 CFG_I_TRIP_CONFIRM 个有效采样超过跳闸值才关桥。
+ * @brief 标幺满量程对应的相电流，A。1 pu 指令 = CFG_I_LIMIT_A / CFG_V_LIMIT 换算，
+ *        已存增益和协议都依赖它，各板相同。实际允许的电流见 CFG_I_MAX_A。
  */
 #define CFG_I_LIMIT_A               (20.0f)
+/**
+ * @brief 按板卡的指令电流上限，A。默认 2 倍额定，不超过 CFG_I_LIMIT_A。
+ *        热降额时进一步降到 CFG_MOTOR_RATED_A。
+ */
+#ifndef CFG_I_MAX_A
+#define CFG_I_MAX_A                 ((2.0f * CFG_MOTOR_RATED_A < CFG_I_LIMIT_A) ? \
+                                     (2.0f * CFG_MOTOR_RATED_A) : CFG_I_LIMIT_A)
+#endif
+/**
+ * @brief 功率级和采样链路允许的相电流硬上限，A。校准试验期间由试验自身的相电流上限
+ *        保护电机，伺服层只保留此硬上限。
+ */
+#define CFG_I_TRIP_HW_A             (30.0f)
+/**
+ * @brief 相电流跳闸阈值，A。默认 1.5 倍指令上限，不超过 CFG_I_TRIP_HW_A。
+ *        连续 CFG_I_TRIP_CONFIRM 个有效采样超过才关桥。
+ */
+#ifndef CFG_I_TRIP_A
+#define CFG_I_TRIP_A                ((1.5f * CFG_I_MAX_A < CFG_I_TRIP_HW_A) ? \
+                                     (1.5f * CFG_I_MAX_A) : CFG_I_TRIP_HW_A)
+#endif
+
+#define CFG_MIN(a, b)               (((a) < (b)) ? (a) : (b))
+#define CFG_CLAMP(x, lo, hi)        (((x) < (lo)) ? (lo) : (((x) > (hi)) ? (hi) : (x)))
+
+/**
+ * @name 整定参数表
+ * @brief 试验与一键辨识按电机推导的限值，板卡可在 board_config.h 覆盖。
+ *        INFO 第 4 页上报激励电压，第 7 页上报最低扫描电压、单项试验限流和摩擦上限。
+ */
+/** @{ */
+/** @brief 库仑摩擦上限，A。辨识、暂存校验和摩擦补偿共用。 */
+#ifndef CFG_FRICTION_MAX_A
+#define CFG_FRICTION_MAX_A          (0.25f * CFG_MOTOR_RATED_A)
+#endif
+/** @brief 已提交模型给出的惯量、粘滞和库仑前馈上限，A。 */
+#ifndef CFG_PLANT_FF_MAX_A
+#define CFG_PLANT_FF_MAX_A          (CFG_MOTOR_RATED_A)
+#endif
+/** @brief 单项试验的 iq 上限，A。 */
+#ifndef CFG_TUNE_TRIAL_I_A
+#define CFG_TUNE_TRIAL_I_A          CFG_MIN(1.0f, CFG_I_MAX_A)
+#endif
+/** @brief 试验期间的相电流跳闸阈值，A。 */
+#ifndef CFG_TUNE_TRIAL_TRIP_A
+#define CFG_TUNE_TRIAL_TRIP_A       CFG_MIN(6.0f, CFG_I_TRIP_A)
+#endif
+/** @brief 一键辨识的闭环 iq 上限，A。I/f 强拖要用到额定电流的 35%。 */
+#ifndef CFG_TUNE_PIPE_I_A
+#define CFG_TUNE_PIPE_I_A           CFG_MIN(4.5f, CFG_I_MAX_A)
+#endif
+/** @brief 一键联合辨识的加速 iq 上限，A。实际指令还受 CFG_TUNE_PIPE_I_A 限制。 */
+#ifndef CFG_TUNE_DYN_I_A
+#define CFG_TUNE_DYN_I_A            (0.70f)
+#endif
+/** @brief 联合辨识未起转或加速偏慢时的 iq 增量，A/ms。 */
+#ifndef CFG_TUNE_DYN_RAMP_A_PER_MS
+#define CFG_TUNE_DYN_RAMP_A_PER_MS  (0.002f)
+#endif
+/** @brief 联合辨识从加速切到滑行的电机轴速度，rad/s。 */
+#ifndef CFG_TUNE_DYN_SPEED_RAD_S
+#define CFG_TUNE_DYN_SPEED_RAD_S    (40.0f)
+#endif
+/** @brief 联合辨识的正反向往返次数。 */
+#ifndef CFG_TUNE_DYN_ROUNDS
+#define CFG_TUNE_DYN_ROUNDS         (3U)
+#endif
+/** @brief 编码器扫描、方向和电阻平台的激励电压，mV。默认按相电阻取 0.85、0.5、0.9 A。 */
+#ifndef CFG_TUNE_SWEEP_MV
+#define CFG_TUNE_SWEEP_MV           CFG_CLAMP(850.0f * CFG_MOTOR_R_OHM, 150.0f, 9000.0f)
+#endif
+#ifndef CFG_TUNE_DIR_MV
+#define CFG_TUNE_DIR_MV             CFG_CLAMP(500.0f * CFG_MOTOR_R_OHM, 200.0f, 3000.0f)
+#endif
+#ifndef CFG_TUNE_RES_MV
+#define CFG_TUNE_RES_MV             CFG_CLAMP(900.0f * CFG_MOTOR_R_OHM, 188.0f, 6000.0f)
+#endif
+/** @brief 主机可请求的最低扫描电压，mV。 */
+#ifndef CFG_TUNE_MIN_SWEEP_MV
+#define CFG_TUNE_MIN_SWEEP_MV       (150U)
+#endif
+/** @} */
+CFG_STATIC_ASSERT(CFG_FRICTION_MAX_A * 1000.0f <= YP_U16_MAX, "friction must fit the profile flag field");
+CFG_STATIC_ASSERT(CFG_TUNE_SWEEP_MV >= (float)CFG_TUNE_MIN_SWEEP_MV && CFG_TUNE_SWEEP_MV <= 9000.0f,
+                  "sweep voltage out of range");
+CFG_STATIC_ASSERT(CFG_TUNE_DIR_MV >= 200.0f && CFG_TUNE_DIR_MV <= 3000.0f, "direction voltage out of range");
+CFG_STATIC_ASSERT(CFG_TUNE_RES_MV >= 188.0f && CFG_TUNE_RES_MV <= 6000.0f, "resistance voltage out of range");
+
+#ifndef CFG_G4_CURRENT_ABBA
+#define CFG_G4_CURRENT_ABBA         (0U)
+#endif
 
 /**
  * @brief 电机轴力矩，单位 Nm。Iq 为相电流峰值。
@@ -120,26 +246,6 @@ extern "C" {
 static inline float Cfg_MotorTorqueNm(float iq_a)
 {
   return CFG_MOTOR_KT_NM_A * iq_a;
-}
-
-/**
- * @brief 当前母线下堵转、Id 为 0 时电机轴能达到的力矩。
- *        电流取软件上限和相电压/相电阻的较小值，相电压为 Vbus × CFG_V_LIMIT。
- */
-static inline float Cfg_StallTorqueNm(float vbus_v)
-{
-  float i_avail;
-
-  if (!(vbus_v > 0.0f) || !(CFG_MOTOR_R_OHM > 0.0f))
-  {
-    return 0.0f;
-  }
-  i_avail = (CFG_V_LIMIT * vbus_v) / CFG_MOTOR_R_OHM;
-  if (i_avail > CFG_I_LIMIT_A)
-  {
-    i_avail = CFG_I_LIMIT_A;
-  }
-  return Cfg_MotorTorqueNm(i_avail);
 }
 
 /**
@@ -183,7 +289,6 @@ static inline float Cfg_PuToNm(float pu)
 #define CFG_CURRENT_EARLY_PWM       (0U)
 #endif
 #define CFG_I_REF_SLEW_A_S          (1000.0f)
-#define CFG_I_TRIP_A                (30.0f)
 /** @brief 连续多少个有效采样超过 CFG_I_TRIP_A 才判过流。 */
 #define CFG_I_TRIP_CONFIRM          (2U)
 /**
@@ -202,7 +307,6 @@ static inline float Cfg_PuToNm(float pu)
 /* Low-side turn-on + amplifier settling before the first sample. */
 #define CFG_ADC_I_BLANK_TICKS       (CFG_SYSCLK_HZ / 500000UL)
 #define CFG_ADC_I_SAMPLE_END_TICKS  (124U)
-#define CFG_ADC_I_OFFSET_SAMPLES    (32U)
 #define CFG_ADC_I_OFFSET_MIN        (1500U)
 #define CFG_ADC_I_OFFSET_MAX        (2600U)
 #define CFG_ADC_I_RAW_MIN           (16U)
@@ -213,13 +317,43 @@ static inline float Cfg_PuToNm(float pu)
 #ifndef CFG_VBUS_SCALE
 #define CFG_VBUS_SCALE              (31.303f)
 #endif
-#define CFG_VBUS_LSB                (0.01f)
 /** @brief 母线采样周期。GD32 上 NTC 在 ADC1，母线固定在 ADC0 规则组。 */
 #define CFG_VBUS_POLL_MS            (5U)
 /** @brief 超过这么久没有新的成功采样，母线读数才作废。单次转换失败仍沿用上一笔。 */
 #define CFG_VBUS_STALE_MS           (100U)
 /** @brief 电流环里连续多少个 PWM 周期读到低于 8 V 才判欠压。20 kHz 下 200 次约 10 ms。 */
 #define CFG_VBUS_UV_CONFIRM         (200U)
+/**
+ * @brief 母线过压跳闸阈值，V。连续 CFG_VBUS_OV_CONFIRM 个电流采样超过才跳闸，
+ *        不论桥臂是否输出。校准试验和流水线的供电上限也取此值。
+ */
+#ifndef CFG_VBUS_OV_V
+#define CFG_VBUS_OV_V               (60.0f)
+#endif
+#define CFG_VBUS_OV_CONFIRM         (200U)
+/**
+ * @brief 回馈限制起点，V。高于此值时回馈方向的电流按 (OV − Vbus)/(OV − 起点) 线性收缩，
+ *        并报 BUS_VOLTAGE_WARNING；过压故障也要降到此值以下才能清除。
+ */
+#ifndef CFG_VBUS_REGEN_V
+#define CFG_VBUS_REGEN_V            (55.0f)
+#endif
+/** @brief 母线警告撤销阈值，V，与 CFG_VBUS_REGEN_V 形成回差。 */
+#define CFG_VBUS_WARN_CLEAR_V       (CFG_VBUS_REGEN_V - 2.0f)
+
+/**
+ * @brief 电机 I²t 热模型时间常数，s。额定电流 CFG_MOTOR_RATED_A 可连续运行。
+ *        归一化热状态 x 以 (I/I_rated)² 为稳态值一阶趋近。
+ */
+#ifndef CFG_I2T_TAU_S
+#define CFG_I2T_TAU_S               (60.0f)
+#endif
+/** @brief x 达到该值时电流上限降到额定，报 CURRENT_LIMIT_ACTIVE。 */
+#define CFG_I2T_FOLD                (1.0f)
+/** @brief x 低于该值时撤销降额；过载故障也要冷却到此值以下才能清除。 */
+#define CFG_I2T_RELEASE             (0.9f)
+/** @brief x 达到该值时跳 STALL_OVERLOAD。降额后仍持续超额（如电压模式、堵转反电势）才会到达。 */
+#define CFG_I2T_TRIP                (1.2f)
 
 /**
  * @brief 板载 NTC（PA3）温度。没焊 NTC 的板子上电探测后不再采样，温度报 0，不报警告和故障。
@@ -237,28 +371,14 @@ static inline float Cfg_PuToNm(float pu)
 #define CFG_TEMP_WARN_CLEAR_C       (75.0f)
 #define CFG_TEMP_FAULT_C            (100.0f)
 
-#define CFG_CAN_MOTION_BASE         (0x100U)
-#define CFG_CAN_VEL_BASE            (0x140U)
-#define CFG_CAN_GAINS_BASE          (0x180U)
-#define CFG_CAN_POS_BASE            (0x1C0U)
-#define CFG_CAN_MGMT_BASE           (0x200U)
-#define CFG_CAN_ACK_BASE            (0x280U)
-#define CFG_CAN_FB_BASE             (0x300U)
-#define CFG_CAN_STATUS_BASE         (0x380U)
-#define CFG_CAN_CURRENT_BASE        (0x400U)
-#define CFG_CAN_CURRENT_CONFIG_BASE (0x440U)
-#define CFG_CAN_COMMISSION_BASE     (0x480U)
-#define CFG_CAN_SYNC_ID             (0x080U)
-#define CFG_CAN_SYNC_REPLY          (0x500U)
-#define CFG_CAN_SYNC_FB             (0x540U)
 #ifndef CFG_MULTIAXIS
 #define CFG_MULTIAXIS               (0U)
 #endif
+/** @brief 多轴轨迹的输出轴速度上限，rad/s。LIMITS 应答、轨迹校验和位置环限速共用。 */
+#define CFG_MULTIAXIS_V_MAX         (30.0f)
 #ifndef CFG_COMMISSION
 #define CFG_COMMISSION              (0U)
 #endif
-/** @brief 广播管理帧 ID，即节点号 0 的管理帧，只接受 DISABLE。 */
-#define CFG_CAN_BROADCAST_ID        (CFG_CAN_MGMT_BASE)
 #define CFG_CAN_RX_SLOTS            (16U)
 
 #ifndef BOARD_APB1_HZ
@@ -279,22 +399,40 @@ static inline float Cfg_PuToNm(float pu)
 #define CFG_ENC_SCLK_MAX_HZ         (15000000UL)
 #endif
 
-#define CFG_POS_LSB                 (0.0001f)
-#define CFG_VEL_LSB                 (0.1f)
-#define CFG_KP_LSB                  (0.01f)
-#define CFG_KD_LSB                  (0.001f)
-#define CFG_KP_VEL_LSB              (0.001f)
-#define CFG_KI_VEL_LSB              (0.001f)
-#define CFG_KP_POS_LSB              (0.01f)
-#define CFG_KI_POS_LSB              (0.001f)
-#define CFG_KD_POS_LSB              (0.001f)
-#define CFG_TORQUE_LSB              (0.001f)
+/**
+ * @brief 运控力矩与运控 Kp/Kd 的十进制指数，经 GET_CURRENT_CONFIG 第 2 页上报。
+ *
+ * 协议 LSB 乘 10^CFG_TORQUE_EXP 后才是本板的实际 LSB。默认 1，力矩小的板卡在
+ * board_config.h 里改成 0。下面的断言保证额定范围装得进线上的整数字段。
+ */
+#ifndef CFG_TORQUE_EXP
+#define CFG_TORQUE_EXP              (1U)
+#endif
+#if (CFG_TORQUE_EXP == 0U)
+#define CFG_TORQUE_SCALE            (1.0f)
+#elif (CFG_TORQUE_EXP == 1U)
+#define CFG_TORQUE_SCALE            (10.0f)
+#elif (CFG_TORQUE_EXP == 2U)
+#define CFG_TORQUE_SCALE            (100.0f)
+#else
+#error "CFG_TORQUE_EXP must be 0..2"
+#endif
+#define CFG_TORQUE_LSB              (YP_TORQUE_LSB * CFG_TORQUE_SCALE)
+#define CFG_KP_LSB                  (YP_KP_LSB_MOTION * CFG_TORQUE_SCALE)
+#define CFG_KD_LSB                  (YP_KD_LSB_MOTION * CFG_TORQUE_SCALE)
+/** @brief 1 pu 指令对应的输出轴力矩，Nm，供编译期断言使用；运行时用 Cfg_OutputNmPerPu()。 */
+#define CFG_OUTPUT_NM_PER_PU        ((CFG_MOTOR_KT_NM_A * CFG_I_LIMIT_A * CFG_GEAR_RATIO) / CFG_V_LIMIT)
 
 #define CFG_VEL_CMD_MIN             (-3276.8f)
 #define CFG_VEL_CMD_MAX             (3276.7f)
 #define CFG_POS_VMAX_DEFAULT        (640.0f / CFG_GEAR_RATIO)
 #define CFG_POS_ACC_DEFAULT         (80.0f / CFG_GEAR_RATIO)
-#define CFG_POS_SETTLE_RAD          (1.0f / CFG_GEAR_RATIO)
+/**
+ * @brief 惯量前馈用的指令加速度：速度指令逐拍差分后一阶低通的系数，以及限幅（输出轴 rad/s²）。
+ *        限幅只挡住指令跳变造成的差分尖峰，正常轨迹远低于它。
+ */
+#define CFG_ACCEL_FF_ALPHA          (0.2f)
+#define CFG_ACCEL_FF_MAX_RAD_S2     (2000.0f)
 #define CFG_VEL_KP_DEFAULT          (0.01f / CFG_GEAR_RATIO)
 #define CFG_VEL_KI_DEFAULT          (0.3f / CFG_GEAR_RATIO)
 #define CFG_POS_KP_DEFAULT          (3.0f / CFG_GEAR_RATIO)
@@ -305,10 +443,54 @@ static inline float Cfg_PuToNm(float pu)
 #define CFG_KD_MIN                  (0.0f)
 #define CFG_KD_MAX                  (1.0f)
 #define CFG_KP_VEL_MAX              (1.0f)
-#define CFG_KI_VEL_MAX              (10.0f)
-#define CFG_KP_POS_MAX              (50.0f)
-#define CFG_KI_POS_MAX              (5.0f)
+#define CFG_KI_VEL_MAX              (40.0f)
+#define CFG_KP_POS_MAX              (200.0f)
+/**
+ * @brief 位置环积分的协议上限。串级位置环不使用这项，字段仍要能装下旧记录。
+ */
+#define CFG_KI_POS_MAX              (65.0f)
 #define CFG_KD_POS_MAX              (5.0f)
+
+CFG_STATIC_ASSERT(CFG_KP_VEL_MAX / YP_KP_LSB_VEL <= YP_U16_MAX, "velocity Kp max exceeds its CAN field");
+CFG_STATIC_ASSERT(CFG_KI_VEL_MAX / YP_KI_LSB_VEL <= YP_U16_MAX, "velocity Ki max exceeds its CAN field");
+CFG_STATIC_ASSERT(CFG_KP_POS_MAX / YP_KP_LSB_POS <= YP_U16_MAX, "position Kp max exceeds its CAN field");
+CFG_STATIC_ASSERT(CFG_KI_POS_MAX / YP_KI_LSB_POS <= YP_U16_MAX, "position Ki max exceeds its CAN field");
+CFG_STATIC_ASSERT(CFG_KD_POS_MAX / YP_KD_LSB_POS <= YP_U16_MAX, "position Kd max exceeds its CAN field");
+CFG_STATIC_ASSERT(CFG_KP_MAX * CFG_OUTPUT_NM_PER_PU / CFG_KP_LSB <= YP_U16_MAX,
+                  "motion Kp max exceeds its CAN field, raise CFG_TORQUE_EXP");
+CFG_STATIC_ASSERT(CFG_KD_MAX * CFG_OUTPUT_NM_PER_PU / CFG_KD_LSB <= YP_U16_MAX,
+                  "motion Kd max exceeds its CAN field, raise CFG_TORQUE_EXP");
+CFG_STATIC_ASSERT(CFG_MOTOR_KT_NM_A * CFG_I_MAX_A * CFG_GEAR_RATIO / CFG_TORQUE_LSB <= YP_I16_MAX,
+                  "rated output torque exceeds its CAN field, raise CFG_TORQUE_EXP");
+CFG_STATIC_ASSERT(CFG_I_MAX_A / YP_CURRENT_LSB <= YP_I16_MAX, "current command exceeds its CAN field");
+CFG_STATIC_ASSERT(CFG_I_LIMIT_A / YP_CURRENT_LSB <= YP_U16_MAX, "current limit exceeds its CAN field");
+CFG_STATIC_ASSERT(CFG_V_LIMIT / YP_VOLT_PU_LSB <= YP_U16_MAX, "voltage limit exceeds its CAN field");
+CFG_STATIC_ASSERT(CFG_MOTOR_KT_NM_A / YP_KT_LSB <= YP_U16_MAX, "Kt exceeds its CAN field");
+CFG_STATIC_ASSERT(CFG_GEAR_RATIO / YP_GEAR_LSB <= YP_U16_MAX, "gear ratio exceeds its CAN field");
+/**
+ * @brief 租约到期后一级软停机的参考减速度，输出轴 rad/s²。
+ *        高减速比关节斜坡减速以防打齿和母线泵升；取 0 时参考立即为零，即准直驱的纯阻尼软刹车。
+ */
+#ifndef CFG_STOP_DECEL_RAD_S2
+#define CFG_STOP_DECEL_RAD_S2       (CFG_POS_ACC_DEFAULT)
+#endif
+/** @brief 软停机制动电流上限，A。限制回馈能量；不超过 CFG_I_MAX_A。 */
+#ifndef CFG_STOP_I_A
+#define CFG_STOP_I_A                (0.5f * CFG_MOTOR_RATED_A)
+#endif
+/** @brief 速度跟踪误差达到该值时制动电流饱和，输出轴 rad/s。由此确定阻尼系数。 */
+#define CFG_STOP_SAT_RAD_S          (2.0f)
+/** @brief 参考到零后速度低于该值并持续 CFG_STOP_STILL_MS，视为停稳，转二级关输出。 */
+#define CFG_STOP_STILL_RAD_S        (0.2f)
+#define CFG_STOP_STILL_MS           (100U)
+/** @brief 参考到零后最多再等多久，ms。到时无论是否停稳都转二级关输出。 */
+#define CFG_STOP_SETTLE_MS          (1000U)
+
+/**
+ * @brief 独立看门狗最短超时，ms。须覆盖一次 Flash 页擦除（擦写期间关中断，擦除前后各喂一次）。
+ *        按低速振荡器上限换算，实际超时在 GD32 上最长约 2 倍、G4 上约 1.15 倍。
+ */
+#define CFG_WDT_TIMEOUT_MS          (300U)
 
 /** @brief 上电后编码器须连续有效的 PWM 采样数（10 ms），满足后才加载或开始校准。 */
 #define CFG_ENC_STABLE_SAMPLES      (200U)
@@ -316,8 +498,6 @@ static inline float Cfg_PuToNm(float pu)
 
 #define CFG_CALI_PP_MIN             (2U)
 #define CFG_CALI_PP_MAX             (30U)
-
-#define CFG_DEBUG_PERIOD_MS         (200U)
 
 #ifndef CFG_FACTORY_TEST
 #define CFG_FACTORY_TEST            (0U)
@@ -336,7 +516,7 @@ static inline float Cfg_PuToNm(float pu)
 #define CFG_FACTORY_I_MIN_RATIO       (0.35f)
 
 #define CFG_FW_MAJOR                (1U)
-#define CFG_FW_MINOR                (6U)
+#define CFG_FW_MINOR                (8U)
 
 #define CFG_NVIC_PWM                (1U)
 #define CFG_NVIC_CTRL               (3U)

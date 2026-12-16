@@ -4,7 +4,6 @@
 #include "board.h"
 #include "config.h"
 #include "debug.h"
-#include "foc_vernier.h"
 #include "pwm.h"
 #include "servo.h"
 #if (CFG_COMMISSION != 0U)
@@ -26,12 +25,14 @@ static uint8_t EncoderReady(void)
 uint8_t Cali_ApplySaved(const CaliNvData_t *nv)
 {
   if (!EncoderReady()) { return 0U; }
-  const uint32_t lock = Board_IrqLock();
-  Servo_SetPolePairs(nv->pole_pairs);
-  Servo_SetEncoderAlignment(nv->encoder_dir, nv->electrical_offset_rad);
-  Servo_SetClosedLoopDir(nv->closed_loop_dir);
-  Foc_VernierSetOffset(nv->enc2_offset_valid ? (float)nv->enc2_offset_raw / 256.0f : 0.0f);
-  Board_IrqUnlock(lock);
+  const ServoAlignment_t alignment = {
+    .pole_pairs = nv->pole_pairs,
+    .encoder_dir = nv->encoder_dir,
+    .closed_loop_dir = nv->closed_loop_dir,
+    .electrical_offset_rad = nv->electrical_offset_rad,
+    .vernier_offset = nv->enc2_offset_valid ? (float)nv->enc2_offset_raw / 256.0f : 0.0f,
+  };
+  if (!Servo_ApplyAlignment(&alignment)) { return 0U; }
 
   if (!Servo_SeedMultiTurn(nv->mt_zero_rad))
   {
@@ -40,16 +41,16 @@ uint8_t Cali_ApplySaved(const CaliNvData_t *nv)
   }
 
   Adc_RefreshVbus();
-  const uint16_t scale = Servo_GetInnerLoop() == CFG_INNER_LOOP_CURRENT
+  const uint16_t scale = Servo_GetInnerLoop() == YP_INNER_LOOP_CURRENT
       ? (uint16_t)((CFG_I_LIMIT_A / CFG_V_LIMIT) * 1000.0f + 0.5f) : 1000U;
   if (nv->user_gains_valid && nv->user_gains_inner_loop == Servo_GetInnerLoop() &&
       nv->user_gains_scale_milli == scale)
   {
-    Servo_SetVelocityGains((float)nv->vel_kp_raw * CFG_KP_VEL_LSB,
-                           (float)nv->vel_ki_raw * CFG_KI_VEL_LSB);
-    Servo_SetPositionGains((float)nv->pos_kp_raw * CFG_KP_POS_LSB,
-                           (float)nv->pos_ki_raw * CFG_KI_POS_LSB,
-                           (float)nv->pos_kd_raw * CFG_KD_POS_LSB);
+    Servo_SetVelocityGains((float)nv->vel_kp_raw * YP_KP_LSB_VEL,
+                           (float)nv->vel_ki_raw * YP_KI_LSB_VEL);
+    Servo_SetPositionGains((float)nv->pos_kp_raw * YP_KP_LSB_POS,
+                           (float)nv->pos_ki_raw * YP_KI_LSB_POS,
+                           (float)nv->pos_kd_raw * YP_KD_LSB_POS);
   }
   if (Servo_GetFault()) { return 0U; }
   Servo_ResumeAfterFlash(SERVO_RUN);
@@ -60,11 +61,7 @@ uint8_t Cali_ApplySaved(const CaliNvData_t *nv)
 uint8_t Cali_Start(void)
 {
   CaliNvData_t nv;
-  uint8_t valid = CaliNv_Load(&nv);
-#if (CFG_COMMISSION != 0U)
-  valid = Commission_MergeAlignment(&nv, valid);
-#endif
-  if (!valid)
+  if (!CaliNv_Load(&nv))
   {
     Dbg_Printf("cali: waiting for host\r\n");
     return 0U;

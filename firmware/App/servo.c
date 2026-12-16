@@ -6,13 +6,16 @@
 #include "encoder.h"
 #include "foc_current.h"
 #include "foc_math.h"
+#include "foc_section.h"
 #include "foc_svpwm.h"
 #include "foc_vernier.h"
 #include "ntc.h"
 #include "pwm.h"
 #include "board.h"
+#include "protect.h"
 #if (CFG_COMMISSION != 0U)
 #include "commission.h"
+#include "pipeline.h"
 #endif
 
 #include <math.h>
@@ -22,11 +25,14 @@ static Foc_Current_t s_cur;
 static volatile ServoMode_t s_mode = SERVO_IDLE;
 static volatile uint8_t s_ctrl_mode = SERVO_CTRL_MOTION;
 static volatile uint8_t s_inner_loop = CFG_INNER_LOOP;
+static volatile uint8_t s_direct_iq;
 static volatile uint8_t s_cmd_valid = 0U;
 
 static volatile float s_p_set;
 static volatile float s_v_set;
 static volatile float s_v_max;
+/** @brief 位置模式的速度前馈，输出轴 rad/s。只有参考生成器（多轴）写入，普通位置指令为 0。 */
+static volatile float s_v_ff;
 static volatile float s_kp;
 static volatile float s_kd;
 static volatile float s_t_ff;
@@ -40,17 +46,32 @@ static volatile int8_t s_closed_loop_dir = 1;
 
 static float s_vel_i;
 static float s_pos_i;
+static float s_v_ref_prev;
+static float s_a_ref;
+static float s_plant_pu;
+static uint8_t s_a_ready;
+static float s_notch_b0, s_notch_b1, s_notch_b2, s_notch_a1, s_notch_a2;
+static float s_notch_x1, s_notch_x2, s_notch_y1, s_notch_y2;
+static float s_notch_depth;
+static uint8_t s_notch_on;
+/** @brief 最近一次 Servo_SetNotch 的入参，关闭时全为 0。 */
+static float s_notch_hz, s_notch_q, s_notch_req_depth;
 
 static volatile float s_ol_d;
 static volatile float s_ol_q;
 static volatile float s_ol_rate;
 static volatile float s_ol_elec;
+static volatile uint8_t s_lowside;
+static volatile uint8_t s_axis_override;
+static volatile float s_axis_id;
+static volatile float s_axis_iq;
 
 static volatile float s_volt_d;
 static volatile float s_volt_q;
 static float s_d_out;
 static float s_q_out;
 static volatile uint16_t s_enc1_raw;
+static volatile uint16_t s_enc1_rejected;
 static volatile uint8_t s_enc1_ok;
 static float s_ia;
 static float s_ib;
@@ -64,8 +85,30 @@ static uint8_t s_command_outputs_disabled;
 static uint8_t s_neutral_updates;
 static volatile uint8_t s_enable_blank;
 static uint8_t s_oc_hits;
-static uint16_t s_uv_hits;
 static volatile uint8_t s_warning;
+
+/**
+ * @brief 实时指令租约。
+ *
+ * NONE：没有主机保持的指令。校准、多轴、关桥和清环路状态后都处于此态。
+ * HELD：主机指令有效，外环每拍递减剩余拍数，只有被执行的实时帧续约。
+ * STOPPING：已到期并闩锁 SERVO_FAULT_CMD_TIMEOUT，外环接管为软停机。
+ */
+typedef enum
+{
+  SERVO_LEASE_NONE = 0,
+  SERVO_LEASE_HELD,
+  SERVO_LEASE_STOPPING
+} ServoLease_t;
+
+#define SERVO_CTRL_TICKS(ms)       ((uint16_t)(((uint32_t)(ms) * CFG_CTRL_HZ) / 1000UL))
+
+static volatile ServoLease_t s_lease = SERVO_LEASE_NONE;
+static volatile uint16_t s_lease_left;
+static volatile uint16_t s_lease_reload = SERVO_CTRL_TICKS(YP_CMD_LEASE_MS_DEFAULT);
+static float s_stop_v;
+static uint16_t s_stop_still;
+static uint16_t s_stop_settle;
 
 #if (BOARD_HAS_ENCODER2 != 0U)
 /** @brief 上电定圈：连续多少次解码一致才采信，最多读多少次（间隔 1 ms）。 */
@@ -94,20 +137,27 @@ static void Servo_ResetOuterGains(void)
   s_t_ff = 0.0f;
   /* Current torque gain differs from the old voltage controller. Require
    * explicit velocity/position tuning instead of silently reusing it. */
-  s_vel_kp = (s_inner_loop == CFG_INNER_LOOP_CURRENT) ? 0.0f : CFG_VEL_KP_DEFAULT;
-  s_vel_ki = (s_inner_loop == CFG_INNER_LOOP_CURRENT) ? 0.0f : CFG_VEL_KI_DEFAULT;
+  s_vel_kp = (s_inner_loop == YP_INNER_LOOP_CURRENT) ? 0.0f : CFG_VEL_KP_DEFAULT;
+  s_vel_ki = (s_inner_loop == YP_INNER_LOOP_CURRENT) ? 0.0f : CFG_VEL_KI_DEFAULT;
   s_pos_kp = CFG_POS_KP_DEFAULT;
   s_pos_ki = CFG_POS_KI_DEFAULT;
   s_pos_kd = CFG_POS_KD_DEFAULT;
 }
+
 
 static void Servo_ClearLoopState(void)
 {
   s_vel_i = 0.0f;
   s_pos_i = 0.0f;
   s_t_ref = 0.0f;
+  s_v_ff = 0.0f;
+  s_a_ref = 0.0f;
+  s_a_ready = 0U;
+  s_plant_pu = 0.0f;
   s_cmd_valid = 0U;
+  s_direct_iq = 0U;
   s_iq_ref = 0.0f;
+  s_lease = SERVO_LEASE_NONE;
 }
 
 static void Servo_Trip(uint16_t fault)
@@ -119,7 +169,7 @@ static void Servo_Trip(uint16_t fault)
   s_neutral_updates = 2U;
   s_enable_blank = 0U;
   s_oc_hits = 0U;
-  s_uv_hits = 0U;
+  Protect_RearmBus();
   Servo_ClearLoopState();
   Foc_CurrentReset(&s_cur);
   s_d_out = 0.0f;
@@ -127,11 +177,20 @@ static void Servo_Trip(uint16_t fault)
   Pwm_ApplyDuty(0.5f, 0.5f, 0.5f);
 }
 
-static float Servo_PiLimited(float *i, float err, float kp, float ki, float dt, float lim)
+static float Servo_PiBounds(float *i, float err, float kp, float ki, float dt, float lower, float upper)
 {
-  *i += ki * err * dt;
-  *i = Foc_Clamp(*i, -lim, lim);
-  return Foc_Clamp((kp * err) + *i, -lim, lim);
+  const float increment = ki * err * dt;
+  const float next_i = Foc_Clamp(*i + increment, lower, upper);
+  const float unsaturated = kp * err + next_i;
+  /* Do not accumulate torque that the downstream actuator cannot deliver.
+   * An error that unwinds saturation must still be integrated. */
+  if (!((unsaturated > upper && increment > 0.0f) ||
+        (unsaturated < lower && increment < 0.0f)))
+  {
+    *i = next_i;
+  }
+  *i = Foc_Clamp(*i, lower, upper);
+  return Foc_Clamp(kp * err + *i, lower, upper);
 }
 
 static float Servo_PosSpeedLimit(float ep, float vmax, float acc)
@@ -311,7 +370,7 @@ void Servo_Init(void)
 #if (BOARD_HAS_CURRENT_SENSE != 0U)
   s_inner_loop = CFG_INNER_LOOP;
 #else
-  s_inner_loop = CFG_INNER_LOOP_VOLTAGE;
+  s_inner_loop = YP_INNER_LOOP_VOLTAGE;
 #endif
   s_closed_loop_dir = 1;
   s_p_set = 0.0f;
@@ -329,6 +388,7 @@ void Servo_Init(void)
   s_vel_i = 0.0f;
   s_pos_i = 0.0f;
   s_cmd_valid = 0U;
+  s_direct_iq = 0U;
   s_d_out = 0.0f;
   s_q_out = 0.0f;
   s_ia = 0.0f;
@@ -337,13 +397,17 @@ void Servo_Init(void)
   s_fault = 0U;
   s_current_missing = 0U;
   s_current_valid = 0U;
+  s_enc1_raw = 0U;
+  s_enc1_rejected = 0U;
   s_encoder_missing = 0U;
   s_encoder_good = 0U;
   s_command_outputs_disabled = 1U;
+  s_lowside = 0U;
+  s_axis_override = 0U;
   s_neutral_updates = 2U;
   s_enable_blank = 0U;
   s_oc_hits = 0U;
-  s_uv_hits = 0U;
+  Protect_Init();
   s_warning = 0U;
   s_temp_valid = 0U;
   s_temp_c = 0.0f;
@@ -369,7 +433,7 @@ static void Servo_EnableOutputsBlanked(void)
 {
   s_enable_blank = (uint8_t)CFG_PWM_ENABLE_BLANK;
   s_oc_hits = 0U;
-  s_uv_hits = 0U;
+  Protect_RearmBus();
   Pwm_EnableOutputs();
 }
 
@@ -386,10 +450,51 @@ static void Servo_ApplyEncoderSample(uint8_t ok, uint16_t raw)
   }
 }
 
-static uint8_t Servo_UpdateCurrent(float elec, float sample_offset_s, uint8_t run_pi, float iq_ref)
+/**
+ * @brief 相电流硬跳闸阈值，A。
+ *
+ * 校准试验由自身的相电流上限保护电机并以 CURRENT_LIMIT 结束试验，该检查在本判定之后，
+ * 因此试验期间这里只保留功率级硬上限，不让板卡阈值抢先闩锁过流。
+ */
+static float Servo_PhaseTripA(void)
+{
+#if (CFG_COMMISSION != 0U)
+  return (Commission_Active() != 0U) ? CFG_I_TRIP_HW_A : CFG_I_TRIP_A;
+#else
+  return CFG_I_TRIP_A;
+#endif
+}
+
+/**
+ * @brief 当前允许的 q 轴电流幅值，A。校准试验期间由试验限幅，其余时间由保护模块给出。
+ */
+static float Servo_IqCeiling(void)
+{
+#if (CFG_COMMISSION != 0U)
+  return Commission_IqLimit();
+#else
+  return Protect_CurrentLimit();
+#endif
+}
+
+/**
+ * @brief 母线偏高时收缩回馈方向的电流，驱动方向不受影响。
+ * @param amps 相电流指令，A，已含闭环方向。
+ */
+static float Servo_LimitRegen(float amps)
+{
+  const float scale = Protect_RegenScale();
+  const float power = amps * (float)s_closed_loop_dir * Foc_EncoderGetVelocity(&s_enc);
+  return ((scale < 1.0f) && (power < 0.0f)) ? (amps * scale) : amps;
+}
+
+YFOC_CCM static uint8_t Servo_UpdateCurrent(float elec, float sample_offset_s, uint8_t run_pi, float iq_ref)
 {
   float ia;
   float ib;
+  Adc_SetCurrentZeroTracking(s_command_outputs_disabled && !s_cmd_valid &&
+      (s_mode == SERVO_IDLE || s_mode == SERVO_RUN) && Servo_EncoderStable() &&
+      fabsf(Foc_EncoderGetVelocity(&s_enc)) < 0.1f);
   const uint8_t result = Adc_ReadPhaseCurrents(&ia, &ib);
   const uint8_t active = (s_mode == SERVO_RUN) || (s_mode == SERVO_OPENLOOP) ||
                          (s_mode == SERVO_VOLTAGE);
@@ -426,8 +531,8 @@ static uint8_t Servo_UpdateCurrent(float elec, float sample_offset_s, uint8_t ru
   s_ia = ia;
   s_ib = ib;
   s_current_valid = 1U;
-  if (active && ((fabsf(ia) > CFG_I_TRIP_A) || (fabsf(ib) > CFG_I_TRIP_A) ||
-                 (fabsf(ia + ib) > CFG_I_TRIP_A)))
+  const float trip = Servo_PhaseTripA();
+  if (active && ((fabsf(ia) > trip) || (fabsf(ib) > trip) || (fabsf(ia + ib) > trip)))
   {
     if (++s_oc_hits >= (uint8_t)CFG_I_TRIP_CONFIRM)
     {
@@ -437,27 +542,30 @@ static uint8_t Servo_UpdateCurrent(float elec, float sample_offset_s, uint8_t ru
     return 0U;
   }
   s_oc_hits = 0U;
+#if CFG_G4_CURRENT_ABBA
+  sample_offset_s += Adc_CurrentSampleDelaySeconds();
+#endif
   elec += Foc_EncoderGetVelocity(&s_enc) * (float)s_enc.pole_pairs * sample_offset_s;
   /**
-   * 0 V 多半是这一拍规则组没转成，不是母线真的没了。沿用上一笔增益，
-   * 只有连续读到低于 8 V 才跳欠压。
+   * 低于 CFG_VBUS_GAIN_MIN_V 的读数不更新增益，沿用上一笔。欠压只在桥臂实际输出时
+   * 计数（含校准开环和电压模式），过压始终计数。
    */
   {
     const float vbus = Adc_GetVbusVolts();
-    if (vbus >= CFG_VBUS_GAIN_MIN_V)
+    const uint8_t driving = active && !((s_mode == SERVO_RUN) && (s_command_outputs_disabled != 0U));
+    const uint16_t bus_fault = (uint16_t)(Protect_Bus(vbus, driving) & (uint16_t)~s_fault);
+    if (vbus >= CFG_VBUS_GAIN_MIN_V) { Foc_CurrentSetVbus(&s_cur, vbus); }
+    if (bus_fault != 0U)
     {
-      s_uv_hits = 0U;
-      Foc_CurrentSetVbus(&s_cur, vbus);
-    }
-    else if ((run_pi != 0U) && (++s_uv_hits >= CFG_VBUS_UV_CONFIRM))
-    {
-      Servo_Trip(SERVO_FAULT_UNDERVOLTAGE);
+      Servo_Trip(bus_fault);
       return 0U;
     }
   }
 #if (CFG_COMMISSION != 0U)
   if (!Commission_Current(elec, ia, ib, iq_ref)) { return 0U; }
-  if (Commission_DAxisStep())
+  if (s_axis_override != 0U)
+    Foc_CurrentStep(&s_cur, s_ia, s_ib, elec, s_axis_id, s_axis_iq, CFG_PWM_DT_S, run_pi);
+  else if (Commission_DAxisStep())
     Foc_CurrentStep(&s_cur, s_ia, s_ib, elec, iq_ref, 0.0f, CFG_PWM_DT_S, run_pi);
   else
 #endif
@@ -478,6 +586,7 @@ static uint8_t Servo_UpdatePwmEncoder(void)
   }
   else
   {
+    s_enc1_rejected++;
     if (s_encoder_missing < 255U) { s_encoder_missing++; }
     s_encoder_good = 0U;
   }
@@ -490,16 +599,62 @@ static uint8_t Servo_UpdatePwmEncoder(void)
   return 1U;
 }
 
-static inline void Servo_RunCurrent(float elec, float signed_ref, uint8_t early)
+/**
+ * @brief 二阶陷波。关闭时原样返回。
+ */
+static float Servo_Notch(float sample)
 {
+  float y;
+  if (s_notch_on == 0U || !isfinite(sample)) { return sample; }
+  y = s_notch_b0 * sample + s_notch_b1 * s_notch_x1 + s_notch_b2 * s_notch_x2
+      - s_notch_a1 * s_notch_y1 - s_notch_a2 * s_notch_y2;
+  if (!isfinite(y))
+  {
+    s_notch_x1 = s_notch_x2 = s_notch_y1 = s_notch_y2 = 0.0f;
+    return sample;
+  }
+  s_notch_x2 = s_notch_x1;
+  s_notch_x1 = sample;
+  s_notch_y2 = s_notch_y1;
+  s_notch_y1 = y;
+  return sample + s_notch_depth * (y - sample);
+}
+
+/**
+ * @brief 由速度指令差分得到加速度，供惯量前馈使用。
+ */
+static void Servo_NoteAccel(float velocity_ref)
+{
+  if (!isfinite(velocity_ref)) { return; }
+  if (s_a_ready == 0U)
+  {
+    s_v_ref_prev = velocity_ref;
+    s_a_ref = 0.0f;
+    s_a_ready = 1U;
+    return;
+  }
+  s_a_ref += CFG_ACCEL_FF_ALPHA * (((velocity_ref - s_v_ref_prev) / CFG_CTRL_DT_S) - s_a_ref);
+  s_v_ref_prev = velocity_ref;
+  if (!isfinite(s_a_ref)) { s_a_ref = 0.0f; }
+  s_a_ref = Foc_Clamp(s_a_ref, -CFG_ACCEL_FF_MAX_RAD_S2, CFG_ACCEL_FF_MAX_RAD_S2);
+}
+
+YFOC_CCM static void Servo_RunCurrent(float elec, float signed_ref, uint8_t early)
+{
+  float amps = signed_ref * (CFG_I_LIMIT_A / CFG_V_LIMIT);
 #if (CFG_COMMISSION != 0U)
-  const float target = Foc_Clamp(Commission_LimitIq(
-      signed_ref * (CFG_I_LIMIT_A / CFG_V_LIMIT) + Commission_Cogging(s_enc1_raw),
-      s_closed_loop_dir), -CFG_I_LIMIT_A, CFG_I_LIMIT_A);
+  const float compensation = s_cmd_valid && !s_direct_iq ? Commission_Cogging(s_enc1_raw) : 0.0f;
+  if (s_direct_iq == 0U)
+  {
+    const float plant = (float)s_closed_loop_dir * s_plant_pu * (CFG_I_LIMIT_A / CFG_V_LIMIT);
+    amps = Servo_Notch(amps - plant) + plant + compensation;
+  }
+  amps = Commission_LimitIq(amps, s_closed_loop_dir);
 #else
-  const float target = Foc_Clamp(signed_ref * (CFG_I_LIMIT_A / CFG_V_LIMIT),
-                                 -CFG_I_LIMIT_A, CFG_I_LIMIT_A);
+  if (s_direct_iq == 0U) { amps = Servo_Notch(amps); }
 #endif
+  const float ceiling = Servo_IqCeiling();
+  const float target = Servo_LimitRegen(Foc_Clamp(amps, -ceiling, ceiling));
   const uint8_t valid = s_cmd_valid;
   /* The current sample is near the peak. The encoder angle is from the
    * preceding valley on the ADC path, or the following valley on fallback. */
@@ -522,7 +677,7 @@ uint8_t Servo_OnCurrentSampleIsr(void)
 #if (CFG_COMMISSION != 0U)
   if (Commission_Active()) { return 0U; }
 #endif
-  if ((s_mode != SERVO_RUN) || (s_inner_loop != CFG_INNER_LOOP_CURRENT) ||
+  if ((s_mode != SERVO_RUN) || (s_inner_loop != YP_INNER_LOOP_CURRENT) ||
       (s_cmd_valid == 0U) || (s_command_outputs_disabled != 0U) || (s_enable_blank != 0U))
   {
     return 0U;
@@ -537,7 +692,7 @@ void Servo_OnPwmEncoderIsr(void)
 }
 #endif
 
-void Servo_OnPwmIsr(void)
+YFOC_CCM void Servo_OnPwmIsr(void)
 {
   const ServoMode_t mode = s_mode;
   const float sample_offset = -0.5f * CFG_PWM_DT_S;
@@ -546,7 +701,9 @@ void Servo_OnPwmIsr(void)
   if (Servo_UpdatePwmEncoder() == 0U) { return; }
 #if (CFG_COMMISSION != 0U)
   if (Commission_Pwm(s_enc1_raw, Foc_EncoderGetMechUnwrapped(&s_enc), Foc_EncoderGetVelocity(&s_enc)))
+  {
     return;
+  }
 #endif
   if ((s_enable_blank != 0U) && (mode != SERVO_IDLE) && (mode != SERVO_FAULT))
   {
@@ -558,10 +715,28 @@ void Servo_OnPwmIsr(void)
 
   if (mode == SERVO_OPENLOOP)
   {
-    s_ol_elec = Foc_WrapAngle0To2Pi(s_ol_elec + (s_ol_rate * CFG_PWM_DT_S));
-    elec = s_ol_elec;
-    (void)Servo_UpdateCurrent(elec, sample_offset, 0U, 0.0f);
-    if (s_mode == mode) { Servo_ApplyDq(s_ol_d, s_ol_q, elec, 1U, 0U); }
+    if (s_lowside != 0U)
+    {
+      (void)Servo_UpdateCurrent(0.0f, sample_offset, 0U, 0.0f);
+      if (s_mode == mode) { Pwm_ApplyDuty(0.0f, 0.0f, 0.0f); }
+    }
+    else
+    {
+      s_ol_elec = Foc_WrapAngle0To2Pi(s_ol_elec + (s_ol_rate * CFG_PWM_DT_S));
+      elec = s_ol_elec;
+      if (s_axis_override != 0U)
+      {
+        if ((Servo_UpdateCurrent(elec, sample_offset, 1U, 0.0f) != 0U) && (s_mode == mode))
+        {
+          Servo_ApplyDq(s_cur.vd, s_cur.vq, elec, 0U, 0U);
+        }
+      }
+      else
+      {
+        (void)Servo_UpdateCurrent(elec, sample_offset, 0U, 0.0f);
+        if (s_mode == mode) { Servo_ApplyDq(s_ol_d, s_ol_q, elec, 1U, 0U); }
+      }
+    }
   }
   else if (mode == SERVO_VOLTAGE)
   {
@@ -594,14 +769,14 @@ void Servo_OnPwmIsr(void)
       }
       return;
     }
-    if (s_inner_loop == CFG_INNER_LOOP_CURRENT)
+    if (s_inner_loop == YP_INNER_LOOP_CURRENT)
     {
       Servo_RunCurrent(elec, signed_ref, 0U);
     }
     else
     {
       (void)Servo_UpdateCurrent(elec, sample_offset, 0U, 0.0f);
-      if (s_fault == 0U) { Servo_ApplyDq(0.0f, signed_ref, elec, 1U, 0U); }
+      if (s_mode == mode) { Servo_ApplyDq(0.0f, signed_ref, elec, 1U, 0U); }
     }
   }
   else
@@ -610,29 +785,146 @@ void Servo_OnPwmIsr(void)
   }
 }
 
+static float Servo_MotionReference(float position, float velocity)
+{
+  float plant = 0.0f;
+#if (CFG_COMMISSION != 0U)
+  if (Commission_Active() == 0U && Pipeline_HasPlant() != 0U)
+  {
+    plant = Pipeline_PlantTorquePu(s_v_set, s_a_ref);
+  }
+#endif
+  s_plant_pu = plant;
+  const float ref = s_kd * (s_v_set - velocity) + s_kp * (s_p_set - position) + s_t_ff + plant;
+  return Foc_Clamp(ref, -CFG_V_LIMIT, CFG_V_LIMIT);
+}
+
+static inline float Servo_FrictionReference(float velocity_ref)
+{
+#if (CFG_COMMISSION != 0U)
+  if (s_inner_loop == YP_INNER_LOOP_CURRENT)
+  {
+    if (Commission_Active() == 0U && Pipeline_HasPlant() != 0U)
+    {
+      s_plant_pu = Pipeline_PlantTorquePu(velocity_ref, s_a_ref);
+      return s_plant_pu;
+    }
+    s_plant_pu = 0.0f;
+    return Commission_Friction(velocity_ref, Foc_EncoderGetVelocity(&s_enc)) *
+           (CFG_V_LIMIT / CFG_I_LIMIT_A);
+  }
+#else
+  (void)velocity_ref;
+#endif
+  s_plant_pu = 0.0f;
+  return 0.0f;
+}
+
+/**
+ * @brief 一级软停机，在外环 ISR 中每拍执行。
+ *
+ * 参考速度从到期时的实测速度按 CFG_STOP_DECEL_RAD_S2 斜坡到零，力矩为阻尼项
+ * kd·(v_ref − v)，限幅到 CFG_STOP_I_A 和外环边界。参考到零后停稳或超时即二级关输出。
+ */
+static void Servo_SoftStop(float v_act, float lower, float upper)
+{
+  const float t_max = fminf(CFG_STOP_I_A, CFG_I_MAX_A) * (CFG_V_LIMIT / CFG_I_LIMIT_A);
+  const float kd = t_max / CFG_STOP_SAT_RAD_S;
+  float t = 0.0f;
+
+  s_stop_v = (CFG_STOP_DECEL_RAD_S2 > 0.0f)
+                 ? Servo_Slew(s_stop_v, 0.0f, CFG_STOP_DECEL_RAD_S2 * CFG_CTRL_DT_S)
+                 : 0.0f;
+  if (isfinite(v_act))
+  {
+    t = Foc_Clamp(kd * (s_stop_v - v_act), -t_max, t_max);
+  }
+  s_t_ref = Foc_Clamp(t, lower, upper);
+  if (s_stop_v != 0.0f)
+  {
+    return;
+  }
+  s_stop_still = (isfinite(v_act) && (fabsf(v_act) < CFG_STOP_STILL_RAD_S))
+                     ? (uint16_t)(s_stop_still + 1U) : 0U;
+  s_stop_settle++;
+  if ((s_stop_still >= SERVO_CTRL_TICKS(CFG_STOP_STILL_MS)) ||
+      (s_stop_settle >= SERVO_CTRL_TICKS(CFG_STOP_SETTLE_MS)))
+  {
+    const uint32_t lock = Board_IrqLock();
+    Servo_Trip(SERVO_FAULT_CMD_TIMEOUT);
+    Board_IrqUnlock(lock);
+  }
+}
+
+/**
+ * @brief 租约计时。到期时闩锁故障并转入软停机。
+ * @return 1 表示本拍力矩已由软停机给出，调用方不再执行外环。
+ */
+static uint8_t Servo_LeaseStep(float v_act, float lower, float upper)
+{
+  if (s_lease == SERVO_LEASE_HELD)
+  {
+    if (--s_lease_left != 0U)
+    {
+      return 0U;
+    }
+    const uint32_t lock = Board_IrqLock();
+    s_fault |= SERVO_FAULT_CMD_TIMEOUT;
+    Board_IrqUnlock(lock);
+    s_lease = SERVO_LEASE_STOPPING;
+    s_direct_iq = 0U;
+    s_plant_pu = 0.0f;
+    s_vel_i = 0.0f;
+    s_pos_i = 0.0f;
+    s_stop_v = isfinite(v_act) ? v_act : 0.0f;
+    s_stop_still = 0U;
+    s_stop_settle = 0U;
+  }
+  if (s_lease != SERVO_LEASE_STOPPING)
+  {
+    return 0U;
+  }
+  Servo_SoftStop(v_act, lower, upper);
+  return 1U;
+}
+
 void Servo_OnCtrlIsr(void)
 {
   float p_act;
   float v_act;
   const float dt = CFG_CTRL_DT_S;
-  const float vlim = CFG_V_LIMIT;
-
-#if CFG_MULTIAXIS
-  if (MultiAxis_Busy())
+  float lower = -CFG_V_LIMIT;
+  float upper = CFG_V_LIMIT;
   {
-    p_act = Servo_MotorToOut(Foc_EncoderGetPosition(&s_enc));
-    v_act = Servo_MotorToOut(Foc_EncoderGetVelocity(&s_enc));
-    float ref, feedforward;
-    if (MultiAxis_Control(p_act, v_act, &ref, &feedforward))
+    const uint16_t overload = (uint16_t)(Protect_Thermal(s_cur.id * s_cur.id + s_cur.iq * s_cur.iq) &
+                                         (uint16_t)~s_fault);
+    if (overload != 0U)
     {
-      const float tracking = Servo_PiLimited(&s_pos_i, ref - p_act, s_pos_kp, s_pos_ki, dt, 30.0f);
-      s_p_set = ref;
-      s_v_set = Foc_Clamp(feedforward + tracking + s_pos_kd * (feedforward-v_act), -30.0f, 30.0f);
-      s_t_ref = Servo_PiLimited(&s_vel_i, s_v_set-v_act, s_vel_kp, s_vel_ki, dt, vlim);
-      s_cmd_valid = 1U;
+      const uint32_t lock = Board_IrqLock();
+      Servo_Trip(overload);
+      Board_IrqUnlock(lock);
     }
-    return;
   }
+  if (s_inner_loop == YP_INNER_LOOP_CURRENT)
+  {
+    const float scale = CFG_V_LIMIT / CFG_I_LIMIT_A;
+    const float limit = Servo_IqCeiling();
+#if (CFG_COMMISSION != 0U)
+    const float feedforward = (float)s_closed_loop_dir * Commission_Cogging(s_enc1_raw);
+#else
+    const float feedforward = 0.0f;
+#endif
+    lower = (-limit - feedforward) * scale;
+    upper = (limit - feedforward) * scale;
+  }
+
+  p_act = Servo_MotorToOut(Foc_EncoderGetPosition(&s_enc));
+  v_act = Servo_MotorToOut(Foc_EncoderGetControlVelocity(&s_enc));
+#if CFG_MULTIAXIS
+  float axis_ref = 0.0f;
+  float axis_ff = 0.0f;
+  /** @note 多轴只提供位置参考和速度前馈，每拍都要调用，它自己的超时和停机检查不依赖模式。 */
+  const uint8_t axis = MultiAxis_Busy() ? MultiAxis_Reference(p_act, v_act, &axis_ref, &axis_ff) : 0U;
 #endif
   if (s_mode != SERVO_RUN)
   {
@@ -644,75 +936,59 @@ void Servo_OnCtrlIsr(void)
     return;
   }
 
-  p_act = Servo_MotorToOut(Foc_EncoderGetPosition(&s_enc));
-  v_act = Servo_MotorToOut(Foc_EncoderGetVelocity(&s_enc));
+  if (Servo_LeaseStep(v_act, lower, upper) != 0U) { return; }
+  if (s_direct_iq) { return; }
 
   if (s_ctrl_mode == SERVO_CTRL_MOTION)
   {
-    const float t_ref = (s_kd * (s_v_set - v_act)) + (s_kp * (s_p_set - p_act)) + s_t_ff;
-    s_t_ref = Foc_Clamp(t_ref, -vlim, vlim);
+    Servo_NoteAccel(s_v_set);
+    s_t_ref = Servo_MotionReference(p_act, v_act);
   }
   else if (s_ctrl_mode == SERVO_CTRL_VELOCITY)
   {
-    s_t_ref = Servo_PiLimited(&s_vel_i, s_v_set - v_act, s_vel_kp, s_vel_ki, dt, vlim);
+    Servo_NoteAccel(s_v_set);
+    const float ff = Servo_FrictionReference(s_v_set);
+    s_t_ref = ff + Servo_PiBounds(&s_vel_i, s_v_set - v_act, s_vel_kp, s_vel_ki, dt,
+                                  lower - ff, upper - ff);
   }
   else
   {
+#if CFG_MULTIAXIS
+    if (axis != 0U)
+    {
+      s_p_set = axis_ref;
+      s_v_ff = axis_ff;
+    }
+#endif
+    const float v_ff = s_v_ff;
     const float ep = s_p_set - p_act;
-    const float d_term = -(s_pos_kd * v_act);
     const float vmax = s_v_max;
     const float v_lim = Servo_PosSpeedLimit(ep, vmax, CFG_POS_ACC_DEFAULT);
-    const float v_prof = (ep >= 0.0f) ? v_lim : -v_lim;
-    const float settle = CFG_POS_SETTLE_RAD;
-    float v_pid;
     float v_ref;
-    float inner_unsat;
-    float pos_i_old;
-    float w;
 
-    pos_i_old = s_pos_i;
+    /**
+     * @brief 串级位置环只留比例。速度指令等于 Kp·位置误差 + 指令速度。
+     *        位置积分和微分不参与：前者把环路变成 III 型，后者把测速噪声灌进外环。
+     */
+    s_pos_i = 0.0f;
     if (vmax <= 0.0f)
     {
-      s_pos_i = 0.0f;
       v_ref = 0.0f;
     }
     else
     {
-      if (s_pos_ki <= 0.0f)
-      {
-        s_pos_i = 0.0f;
-        v_pid = (s_pos_kp * ep) + d_term;
-      }
-      else
-      {
-        s_pos_i += s_pos_ki * ep * dt;
-        s_pos_i = Foc_Clamp(s_pos_i, -vmax, vmax);
-        v_pid = (s_pos_kp * ep) + s_pos_i + d_term;
-      }
-      v_pid = Foc_Clamp(v_pid, -vmax, vmax);
-      if (fabsf(ep) >= settle)
-      {
-        w = 1.0f;
-      }
-      else if (settle <= 0.0f)
-      {
-        w = 0.0f;
-      }
-      else
-      {
-        w = fabsf(ep) / settle;
-      }
-      /* Far: follow vmax / sqrt(2 a |ep|). Near: hand off to PID. */
-      v_ref = (w * v_prof) + ((1.0f - w) * v_pid);
-      v_ref = Foc_Clamp(v_ref, -vmax, vmax);
+      v_ref = Foc_Clamp(v_ff + Foc_Clamp(s_pos_kp * ep, -v_lim, v_lim), -vmax, vmax);
     }
 
-    inner_unsat = (s_vel_kp * (v_ref - v_act)) + s_vel_i + (s_vel_ki * (v_ref - v_act) * dt);
-    s_t_ref = Servo_PiLimited(&s_vel_i, v_ref - v_act, s_vel_kp, s_vel_ki, dt, vlim);
-    if ((inner_unsat > vlim) || (inner_unsat < -vlim))
-    {
-      s_pos_i = pos_i_old;
-    }
+    Servo_NoteAccel(v_ref);
+    const float ff = Servo_FrictionReference(v_ref);
+    float velocity_kp = s_vel_kp;
+#if (CFG_COMMISSION != 0U)
+    if (s_inner_loop == YP_INNER_LOOP_CURRENT)
+      velocity_kp = Commission_PositionVelocityKp(velocity_kp);
+#endif
+    s_t_ref = ff + Servo_PiBounds(&s_vel_i, v_ref - v_act, velocity_kp, s_vel_ki, dt,
+                                  lower - ff, upper - ff);
   }
 }
 
@@ -741,7 +1017,14 @@ ServoMode_t Servo_GetMode(void)
 void Servo_SetOpenloop(float d_v, float q_v, float elec_rate_rad_s, float elec_angle_rad)
 {
   const uint32_t primask = Board_IrqLock();
-  if (s_fault != 0U) { Board_IrqUnlock(primask); return; }
+  if (s_fault != 0U || !isfinite(d_v) || !isfinite(q_v) || !isfinite(elec_rate_rad_s) ||
+      !isfinite(elec_angle_rad))
+  {
+    Board_IrqUnlock(primask);
+    return;
+  }
+  s_lowside = 0U;
+  s_axis_override = 0U;
   s_ol_d = d_v;
   s_ol_q = q_v;
   s_ol_rate = elec_rate_rad_s;
@@ -755,9 +1038,13 @@ void Servo_SetOpenloop(float d_v, float q_v, float elec_rate_rad_s, float elec_a
 
 void Servo_SetOpenloopRate(float elec_rate_rad_s)
 {
-  if (s_fault != 0U) { return; }
-  s_ol_rate = elec_rate_rad_s;
-  s_mode = SERVO_OPENLOOP;
+  const uint32_t lock = Board_IrqLock();
+  if (s_fault == 0U && isfinite(elec_rate_rad_s))
+  {
+    s_ol_rate = elec_rate_rad_s;
+    s_mode = SERVO_OPENLOOP;
+  }
+  Board_IrqUnlock(lock);
 }
 
 float Servo_GetOpenloopElec(void)
@@ -765,10 +1052,118 @@ float Servo_GetOpenloopElec(void)
   return s_ol_elec;
 }
 
+void Servo_ClearExcitation(void)
+{
+  s_lowside = 0U;
+  s_axis_override = 0U;
+}
+
+/**
+ * @brief 三相下桥臂直通，绕组短路，用于零电流偏置采样。
+ */
+void Servo_SetLowSideZero(void)
+{
+  const uint32_t lock = Board_IrqLock();
+  if (s_fault != 0U) { Board_IrqUnlock(lock); return; }
+  s_lowside = 1U;
+  s_axis_override = 0U;
+  s_ol_d = 0.0f;
+  s_ol_q = 0.0f;
+  s_ol_rate = 0.0f;
+  s_mode = SERVO_OPENLOOP;
+  s_command_outputs_disabled = 0U;
+  Board_IrqUnlock(lock);
+}
+
+/**
+ * @brief 在强制电角度上闭合电流环。角度不读取编码器。
+ * @param id_a             d 轴电流，A。
+ * @param iq_a             q 轴电流，A。
+ * @param elec_rad         起始电角度，rad。
+ * @param elec_rate_rad_s  电角速度，rad/s。
+ */
+void Servo_SetForcedCurrent(float id_a, float iq_a, float elec_rad, float elec_rate_rad_s)
+{
+  const uint32_t lock = Board_IrqLock();
+  if (s_fault != 0U || !isfinite(id_a) || !isfinite(iq_a) || !isfinite(elec_rate_rad_s) ||
+      !isfinite(elec_rad))
+  {
+    Board_IrqUnlock(lock);
+    return;
+  }
+  s_lowside = 0U;
+  s_axis_override = 1U;
+  s_axis_id = id_a;
+  s_axis_iq = iq_a;
+  s_ol_rate = elec_rate_rad_s;
+  s_ol_elec = Foc_WrapAngle0To2Pi(elec_rad);
+  s_mode = SERVO_OPENLOOP;
+  s_command_outputs_disabled = 0U;
+  Board_IrqUnlock(lock);
+}
+
+/**
+ * @brief 用当前电流环进入速度模式。速度指令是输出轴 rad/s。
+ */
+void Servo_EnterVelocity(float output_rad_s, float kp, float ki)
+{
+  const uint32_t lock = Board_IrqLock();
+  if (s_fault != 0U || !isfinite(output_rad_s) || !isfinite(kp) || !isfinite(ki))
+  {
+    Board_IrqUnlock(lock);
+    return;
+  }
+  s_lowside = 0U;
+  s_axis_override = 0U;
+  s_direct_iq = 0U;
+  s_ctrl_mode = SERVO_CTRL_VELOCITY;
+  s_vel_kp = Foc_Clamp(kp, 0.0f, CFG_KP_VEL_MAX);
+  s_vel_ki = Foc_Clamp(ki, 0.0f, CFG_KI_VEL_MAX);
+  s_vel_i = 0.0f;
+  s_v_set = Foc_Clamp(output_rad_s, CFG_VEL_CMD_MIN, CFG_VEL_CMD_MAX);
+  s_cmd_valid = 1U;
+  s_command_outputs_disabled = 0U;
+  s_mode = SERVO_RUN;
+  Board_IrqUnlock(lock);
+}
+
+/**
+ * @brief 纯力矩模式，直接给出 q 轴电流。
+ * @param iq_a  q 轴电流，A。正方向再乘闭环转矩方向。
+ */
+void Servo_EnterTorque(float iq_a)
+{
+  const uint32_t lock = Board_IrqLock();
+  if (s_fault != 0U || !isfinite(iq_a)) { Board_IrqUnlock(lock); return; }
+  s_lowside = 0U;
+  s_axis_override = 0U;
+  s_ctrl_mode = SERVO_CTRL_MOTION;
+  s_direct_iq = 1U;
+  s_plant_pu = 0.0f;
+  s_t_ref = Foc_Clamp(iq_a * (CFG_V_LIMIT / CFG_I_LIMIT_A), -CFG_V_LIMIT, CFG_V_LIMIT);
+  s_cmd_valid = 1U;
+  s_command_outputs_disabled = 0U;
+  s_mode = SERVO_RUN;
+  Board_IrqUnlock(lock);
+}
+
+/**
+ * @brief 上一拍电流环输出的 d/q 电压，单位 V。
+ */
+void Servo_GetPhaseVoltage(float *vd_v, float *vq_v)
+{
+  const uint32_t lock = Board_IrqLock();
+  const float vd = s_cur.vd * s_cur.vbus_v;
+  const float vq = s_cur.vq * s_cur.vbus_v;
+  Board_IrqUnlock(lock);
+  if (vd_v != 0) { *vd_v = vd; }
+  if (vq_v != 0) { *vq_v = vq; }
+}
+
 void Servo_SetVoltageCmd(float d_v, float q_v)
 {
   const uint32_t primask = Board_IrqLock();
-  if (s_fault != 0U) { Board_IrqUnlock(primask); return; }
+  if (s_fault != 0U || !isfinite(d_v) || !isfinite(q_v)) { Board_IrqUnlock(primask); return; }
   s_volt_d = d_v;
   s_volt_q = q_v;
   s_d_out = d_v;
@@ -777,13 +1172,37 @@ void Servo_SetVoltageCmd(float d_v, float q_v)
   Board_IrqUnlock(primask);
 }
 
+void Servo_SetDirectIq(float amps)
+{
+  const uint32_t lock = Board_IrqLock();
+  if (s_mode == SERVO_RUN && s_fault == 0U && s_ctrl_mode == SERVO_CTRL_MOTION &&
+      s_inner_loop == YP_INNER_LOOP_CURRENT && isfinite(amps))
+  {
+    s_t_ref = Foc_Clamp(amps * (CFG_V_LIMIT / CFG_I_LIMIT_A), -CFG_V_LIMIT, CFG_V_LIMIT);
+    s_direct_iq = 1U;
+    s_cmd_valid = 1U;
+  }
+  Board_IrqUnlock(lock);
+}
+
 void Servo_SetMotion(float p_set, float v_set, float t_ff)
 {
   const uint32_t primask = Board_IrqLock();
-  if (s_fault != 0U) { Board_IrqUnlock(primask); return; }
+  if (s_fault != 0U || !isfinite(p_set) || !isfinite(v_set) || !isfinite(t_ff))
+  {
+    Board_IrqUnlock(primask);
+    return;
+  }
   s_p_set = p_set;
   s_v_set = Foc_Clamp(v_set, CFG_VEL_CMD_MIN, CFG_VEL_CMD_MAX);
   s_t_ff = Foc_Clamp(t_ff, -1.0f, 1.0f);
+  if (s_direct_iq)
+  {
+    /* Publish the new torque and its compensation policy together. */
+    s_t_ref = Servo_MotionReference(Servo_MotorToOut(Foc_EncoderGetPosition(&s_enc)),
+                                    Servo_MotorToOut(Foc_EncoderGetControlVelocity(&s_enc)));
+    s_direct_iq = 0U;
+  }
   s_cmd_valid = 1U;
   Board_IrqUnlock(primask);
 }
@@ -791,28 +1210,165 @@ void Servo_SetMotion(float p_set, float v_set, float t_ff)
 void Servo_SetVelocityCmd(float v_set)
 {
   const uint32_t primask = Board_IrqLock();
-  if (s_fault != 0U) { Board_IrqUnlock(primask); return; }
+  if (s_fault != 0U || !isfinite(v_set)) { Board_IrqUnlock(primask); return; }
   s_v_set = Foc_Clamp(v_set, CFG_VEL_CMD_MIN, CFG_VEL_CMD_MAX);
   s_cmd_valid = 1U;
   Board_IrqUnlock(primask);
 }
 
-void Servo_SetPositionCmd(float p_set, float v_max)
+/**
+ * @brief 同一临界区写入位置、速度上限和指令速度。
+ * @param p_set         输出轴位置，rad。
+ * @param v_max         速度上限，输出轴 rad/s。
+ * @param output_rad_s  指令速度，输出轴 rad/s。
+ */
+void Servo_SetPositionWithFeedforward(float p_set, float v_max, float output_rad_s)
 {
   const uint32_t primask = Board_IrqLock();
-  if (s_fault != 0U) { Board_IrqUnlock(primask); return; }
+  if (s_fault != 0U || !isfinite(p_set) || !isfinite(v_max) || !isfinite(output_rad_s))
+  {
+    Board_IrqUnlock(primask);
+    return;
+  }
   s_p_set = p_set;
   s_v_max = Foc_Clamp(v_max, 0.0f, CFG_VEL_CMD_MAX);
+  s_v_ff = Foc_Clamp(output_rad_s, CFG_VEL_CMD_MIN, CFG_VEL_CMD_MAX);
   s_cmd_valid = 1U;
   Board_IrqUnlock(primask);
 }
 
+void Servo_SetPositionFeedforward(float output_rad_s)
+{
+  const uint32_t primask = Board_IrqLock();
+  if (!isfinite(output_rad_s))
+  {
+    Board_IrqUnlock(primask);
+    return;
+  }
+  s_v_ff = Foc_Clamp(output_rad_s, CFG_VEL_CMD_MIN, CFG_VEL_CMD_MAX);
+  Board_IrqUnlock(primask);
+}
+
+void Servo_SetPositionCmd(float p_set, float v_max)
+{
+  Servo_SetPositionWithFeedforward(p_set, v_max, 0.0f);
+}
+
+uint8_t Servo_EngagePosition(float v_max)
+{
+  const uint32_t lock = Board_IrqLock();
+  const uint8_t driving = (s_cmd_valid != 0U) && (s_command_outputs_disabled == 0U);
+  if (s_fault != 0U || s_mode != SERVO_RUN || !isfinite(v_max) || v_max <= 0.0f)
+  {
+    Board_IrqUnlock(lock);
+    return 0U;
+  }
+  s_lowside = 0U;
+  s_axis_override = 0U;
+  s_vel_i = driving ? s_t_ref : 0.0f;
+  s_direct_iq = 0U;
+  s_plant_pu = 0.0f;
+  s_ctrl_mode = SERVO_CTRL_POSITION;
+  s_p_set = Servo_MotorToOut(Foc_EncoderGetPosition(&s_enc));
+  s_v_max = Foc_Clamp(v_max, 0.0f, CFG_VEL_CMD_MAX);
+  s_v_ff = 0.0f;
+  s_pos_i = 0.0f;
+  s_a_ready = 0U;
+  s_lease = SERVO_LEASE_NONE;
+  s_cmd_valid = 1U;
+  Board_IrqUnlock(lock);
+  return 1U;
+}
+
+void Servo_EnterImpedance(float output_rad, float kp, float kd)
+{
+  const uint32_t lock = Board_IrqLock();
+  if (s_fault != 0U || !isfinite(output_rad) || !isfinite(kp) || !isfinite(kd))
+  {
+    Board_IrqUnlock(lock);
+    return;
+  }
+  s_lowside = 0U;
+  s_axis_override = 0U;
+  s_direct_iq = 0U;
+  s_ctrl_mode = SERVO_CTRL_MOTION;
+  s_kp = Foc_Clamp(kp, CFG_KP_MIN, CFG_KP_MAX);
+  s_kd = Foc_Clamp(kd, CFG_KD_MIN, CFG_KD_MAX);
+  s_p_set = output_rad;
+  s_v_set = 0.0f;
+  s_t_ff = 0.0f;
+  s_a_ready = 0U;
+  s_cmd_valid = 1U;
+  s_command_outputs_disabled = 0U;
+  s_mode = SERVO_RUN;
+  Board_IrqUnlock(lock);
+}
+
+void Servo_SetNotch(float hz, float q, float depth)
+{
+  float b0, b1, b2, a1, a2, w0, alpha, a0, cw;
+  const uint32_t lock = Board_IrqLock();
+  if (!(hz > 1.0f) || !(q >= 0.2f) || !isfinite(q) || !(depth > 0.0f) ||
+      !(hz < 0.45f * (float)CFG_PWM_HZ))
+  {
+    s_notch_on = 0U;
+    s_notch_x1 = s_notch_x2 = s_notch_y1 = s_notch_y2 = 0.0f;
+    s_notch_hz = s_notch_q = s_notch_req_depth = 0.0f;
+    Board_IrqUnlock(lock);
+    return;
+  }
+  s_notch_hz = hz;
+  s_notch_q = q;
+  s_notch_req_depth = depth;
+  w0 = FOC_TWO_PI * hz / (float)CFG_PWM_HZ;
+  cw = cosf(w0);
+  alpha = sinf(w0) / (2.0f * q);
+  a0 = 1.0f + alpha;
+  b0 = 1.0f / a0;
+  b1 = -2.0f * cw / a0;
+  b2 = b0;
+  a1 = -2.0f * cw / a0;
+  a2 = (1.0f - alpha) / a0;
+  s_notch_on = 0U;
+  s_notch_b0 = b0;
+  s_notch_b1 = b1;
+  s_notch_b2 = b2;
+  s_notch_a1 = a1;
+  s_notch_a2 = a2;
+  s_notch_depth = Foc_Clamp(depth, 0.0f, 1.0f);
+  s_notch_x1 = s_notch_x2 = s_notch_y1 = s_notch_y2 = 0.0f;
+  s_notch_on = 1U;
+  Board_IrqUnlock(lock);
+}
+
 void Servo_SetGains(float kp, float kd)
 {
+  if (!isfinite(kp) || !isfinite(kd)) { return; }
   const uint32_t primask = Board_IrqLock();
   s_kp = Foc_Clamp(kp, CFG_KP_MIN, CFG_KP_MAX);
   s_kd = Foc_Clamp(kd, CFG_KD_MIN, CFG_KD_MAX);
   Board_IrqUnlock(primask);
+}
+
+void Servo_RenewCommandLease(void)
+{
+  const uint32_t lock = Board_IrqLock();
+  if ((s_mode == SERVO_RUN) && (s_fault == 0U) && (s_cmd_valid != 0U))
+  {
+    s_lease_left = s_lease_reload;
+    s_lease = SERVO_LEASE_HELD;
+  }
+  Board_IrqUnlock(lock);
+}
+
+uint8_t Servo_SetCommandLease(uint16_t ms)
+{
+  if ((ms < YP_CMD_LEASE_MS_MIN) || (ms > YP_CMD_LEASE_MS_MAX))
+  {
+    return 0U;
+  }
+  s_lease_reload = SERVO_CTRL_TICKS(ms);
+  return 1U;
 }
 
 void Servo_GetGains(float *kp, float *kd)
@@ -829,6 +1385,7 @@ void Servo_GetGains(float *kp, float *kd)
 
 void Servo_SetVelocityGains(float kp, float ki)
 {
+  if (!isfinite(kp) || !isfinite(ki)) { return; }
   const uint32_t primask = Board_IrqLock();
   s_vel_kp = Foc_Clamp(kp, 0.0f, CFG_KP_VEL_MAX);
   s_vel_ki = Foc_Clamp(ki, 0.0f, CFG_KI_VEL_MAX);
@@ -853,6 +1410,7 @@ void Servo_GetVelocityGains(float *kp, float *ki)
 
 void Servo_SetPositionGains(float kp, float ki, float kd)
 {
+  if (!isfinite(kp) || !isfinite(ki) || !isfinite(kd)) { return; }
   const uint32_t primask = Board_IrqLock();
   s_pos_kp = Foc_Clamp(kp, 0.0f, CFG_KP_POS_MAX);
   s_pos_ki = Foc_Clamp(ki, 0.0f, CFG_KI_POS_MAX);
@@ -899,10 +1457,10 @@ void Servo_SetInnerLoop(uint8_t mode)
   const uint32_t primask = Board_IrqLock();
 #if (BOARD_CURRENT_CONTROL_SUPPORTED == 0U)
   (void)mode;
-  s_inner_loop = CFG_INNER_LOOP_VOLTAGE;
+  s_inner_loop = YP_INNER_LOOP_VOLTAGE;
 #else
-  s_inner_loop = (mode == CFG_INNER_LOOP_CURRENT) ? CFG_INNER_LOOP_CURRENT
-                                                  : CFG_INNER_LOOP_VOLTAGE;
+  s_inner_loop = (mode == YP_INNER_LOOP_CURRENT) ? YP_INNER_LOOP_CURRENT
+                                                  : YP_INNER_LOOP_VOLTAGE;
 #endif
   Servo_ClearLoopState();
   Servo_ResetOuterGains();
@@ -919,17 +1477,28 @@ uint8_t Servo_GetInnerLoop(void)
 
 void Servo_SetCurrentGains(float kp, float ki)
 {
+  Servo_SetDqCurrentGains(kp, kp, ki);
+}
+
+void Servo_SetDqCurrentGains(float kp_d, float kp_q, float ki)
+{
+  if (!isfinite(kp_d) || !isfinite(kp_q) || !isfinite(ki)) { return; }
   const uint32_t lock = Board_IrqLock();
-  s_cur.kp_v = kp;
+  s_cur.kp_v = kp_d;
+  s_cur.kp_v_q = kp_q;
   s_cur.ki_v = ki;
   Foc_CurrentReset(&s_cur);
   Board_IrqUnlock(lock);
 }
 
+/**
+ * @brief 读回电流环比例和积分。比例取 q 轴，与参数记录中保存的是同一个数。
+ *        d 轴比例由电感比还原，不写入这份记录。
+ */
 void Servo_GetCurrentGains(float *kp, float *ki)
 {
   const uint32_t lock = Board_IrqLock();
-  *kp = s_cur.kp_v;
+  *kp = (s_cur.kp_v_q > 0.0f) ? s_cur.kp_v_q : s_cur.kp_v;
   *ki = s_cur.ki_v;
   Board_IrqUnlock(lock);
 }
@@ -1022,7 +1591,8 @@ uint8_t Servo_ClearFault(void)
       (s_encoder_missing != 0U) || !isfinite(vbus) || (vbus < CFG_VBUS_GAIN_MIN_V) ||
       (fabsf(s_ia) > 1.0f) || (fabsf(s_ib) > 1.0f) || (fabsf(s_ia + s_ib) > 1.0f) ||
       (((s_fault & SERVO_FAULT_OVER_TEMP) != 0U) && (s_temp_valid != 0U) &&
-       (s_temp_c >= CFG_TEMP_WARN_CLEAR_C)))
+       (s_temp_c >= CFG_TEMP_WARN_CLEAR_C)) ||
+      (Protect_FaultClearable(s_fault, vbus) == 0U))
   {
     Board_IrqUnlock(primask);
     return 0U;
@@ -1038,7 +1608,7 @@ uint8_t Servo_ClearFault(void)
   s_neutral_updates = 2U;
   s_enable_blank = 0U;
   s_oc_hits = 0U;
-  s_uv_hits = 0U;
+  Protect_RearmBus();
   Board_IrqUnlock(primask);
   return 1U;
 }
@@ -1066,11 +1636,13 @@ ServoMode_t Servo_PauseForFlash(void)
   const ServoMode_t previous = s_mode;
   s_mode = (s_fault != 0U || previous == SERVO_FAULT) ? SERVO_FAULT : SERVO_IDLE;
   Pwm_DisableOutputs();
+  s_lowside = 0U;
+  s_axis_override = 0U;
   s_command_outputs_disabled = 1U;
   s_neutral_updates = 2U;
   s_enable_blank = 0U;
   s_oc_hits = 0U;
-  s_uv_hits = 0U;
+  Protect_RearmBus();
   Servo_ClearLoopState();
   Foc_CurrentReset(&s_cur);
   s_d_out = 0.0f;
@@ -1212,7 +1784,7 @@ uint8_t Servo_SampleVernier(uint16_t *raw1_out, uint16_t *raw2_out)
 
 uint8_t Servo_GetWarning(void)
 {
-  return s_warning;
+  return (uint8_t)(s_warning | Protect_Warning());
 }
 
 float Servo_GetZeroMotor(void)
@@ -1220,19 +1792,127 @@ float Servo_GetZeroMotor(void)
   return s_enc.mech_zero;
 }
 
-void Servo_SetClosedLoopDir(int8_t dir)
+/**
+ * @brief 此刻桥不按编码器角换相，改对齐或修正不会让电流矢量跳变。须持锁调用。
+ */
+static uint8_t Servo_EncoderAngleUnused(void)
 {
-  s_closed_loop_dir = (dir < 0) ? -1 : 1;
+  const ServoMode_t mode = s_mode;
+  if (mode == SERVO_IDLE || mode == SERVO_FAULT || mode == SERVO_OPENLOOP) { return 1U; }
+  return (uint8_t)(mode == SERVO_RUN && s_command_outputs_disabled != 0U && s_cmd_valid == 0U);
 }
 
-void Servo_SetEncoderAlignment(int8_t encoder_dir, float electrical_offset_rad)
+uint8_t Servo_ApplyAlignment(const ServoAlignment_t *alignment)
 {
-  Foc_EncoderSetAlignment(&s_enc, encoder_dir, electrical_offset_rad);
+  uint8_t applied = 0U;
+  if (alignment == 0 || alignment->pole_pairs == 0U ||
+      !isfinite(alignment->electrical_offset_rad) || !isfinite(alignment->vernier_offset))
+  {
+    return 0U;
+  }
+  const uint32_t primask = Board_IrqLock();
+  if (Servo_EncoderAngleUnused() != 0U)
+  {
+    const int8_t dir = (alignment->encoder_dir < 0) ? -1 : 1;
+    const float sign = (float)(s_enc.direction * dir);
+    const float raw = s_enc.last_raw_mech;
+    /** @note SeedAbs 要的是未修正的累计角，用修正后的角会把谐波再加一遍。 */
+    const float absolute = s_enc.mech_unwrapped * sign;
+    const float zero = s_enc.mech_zero * sign;
+    const uint8_t seeded = s_enc.initialized;
+    Foc_EncoderSetPolePairs(&s_enc, alignment->pole_pairs);
+    Foc_EncoderSetAlignment(&s_enc, dir, alignment->electrical_offset_rad);
+    if (seeded != 0U) { Foc_EncoderSeedAbs(&s_enc, raw, absolute); }
+    Foc_EncoderSetZeroAbs(&s_enc, zero);
+    s_closed_loop_dir = (alignment->closed_loop_dir < 0) ? -1 : 1;
+    Foc_VernierSetOffset(alignment->vernier_offset);
+    applied = 1U;
+  }
+  Board_IrqUnlock(primask);
+  return applied;
 }
 
-void Servo_SetPolePairs(uint8_t pole_pairs)
+void Servo_GetAlignment(ServoAlignment_t *out)
 {
-  Foc_EncoderSetPolePairs(&s_enc, pole_pairs);
+  if (out == 0) { return; }
+  const uint32_t primask = Board_IrqLock();
+  out->pole_pairs = s_enc.pole_pairs;
+  out->encoder_dir = s_enc.direction;
+  out->closed_loop_dir = s_closed_loop_dir;
+  out->electrical_offset_rad = s_enc.electrical_offset_rad;
+  out->vernier_offset = Foc_VernierGetOffset();
+  Board_IrqUnlock(primask);
+}
+
+uint8_t Servo_ApplyEncoderCorrection(const ServoEncoderCorrection_t *correction)
+{
+  uint8_t applied = 0U;
+  if (correction == 0 ||
+      !(hypotf(correction->sin1_rad, correction->cos1_rad) <= FOC_ENCODER_HARMONIC_MAX_RAD) ||
+      !(hypotf(correction->sin2_rad, correction->cos2_rad) <= FOC_ENCODER_HARMONIC_MAX_RAD))
+  {
+    return 0U;
+  }
+  const uint32_t primask = Board_IrqLock();
+  if (Servo_EncoderAngleUnused() != 0U)
+  {
+    Foc_EncoderSetEccLut(correction->ecc_on != 0U ? correction->ecc_mrad : 0);
+    (void)Foc_EncoderSetFirstHarmonic(&s_enc, correction->sin1_rad, correction->cos1_rad);
+    (void)Foc_EncoderSetHarmonicCorrection(&s_enc, correction->sin2_rad, correction->cos2_rad);
+    applied = 1U;
+  }
+  Board_IrqUnlock(primask);
+  return applied;
+}
+
+void Servo_GetEncoderCorrection(ServoEncoderCorrection_t *out)
+{
+  if (out == 0) { return; }
+  const uint32_t primask = Board_IrqLock();
+  out->sin1_rad = s_enc.harmonic_sin1;
+  out->cos1_rad = s_enc.harmonic_cos1;
+  out->sin2_rad = s_enc.harmonic_sin2;
+  out->cos2_rad = s_enc.harmonic_cos2;
+  out->ecc_on = Foc_EncoderGetEccLut(out->ecc_mrad);
+  Board_IrqUnlock(primask);
+}
+
+void Servo_SnapshotConfig(ServoConfig_t *out)
+{
+  if (out == 0) { return; }
+  const uint32_t primask = Board_IrqLock();
+  out->cur_kp_d = s_cur.kp_v;
+  out->cur_kp_q = s_cur.kp_v_q;
+  out->cur_ki = s_cur.ki_v;
+  out->vel_kp = s_vel_kp;
+  out->vel_ki = s_vel_ki;
+  out->pos_kp = s_pos_kp;
+  out->pos_ki = s_pos_ki;
+  out->pos_kd = s_pos_kd;
+  out->mit_kp = s_kp;
+  out->mit_kd = s_kd;
+  out->notch_hz = s_notch_hz;
+  out->notch_q = s_notch_q;
+  out->notch_depth = s_notch_req_depth;
+  out->ctrl_mode = s_ctrl_mode;
+  Board_IrqUnlock(primask);
+  Servo_GetAlignment(&out->alignment);
+  Servo_GetEncoderCorrection(&out->correction);
+}
+
+uint8_t Servo_RestoreConfig(const ServoConfig_t *config)
+{
+  uint8_t restored;
+  if (config == 0) { return 0U; }
+  restored = Servo_ApplyAlignment(&config->alignment);
+  restored &= Servo_ApplyEncoderCorrection(&config->correction);
+  Servo_SetDqCurrentGains(config->cur_kp_d, config->cur_kp_q, config->cur_ki);
+  Servo_SetVelocityGains(config->vel_kp, config->vel_ki);
+  Servo_SetPositionGains(config->pos_kp, config->pos_ki, config->pos_kd);
+  Servo_SetGains(config->mit_kp, config->mit_kd);
+  Servo_SetNotch(config->notch_hz, config->notch_q, config->notch_depth);
+  Servo_SetCtrlMode(config->ctrl_mode);
+  return restored;
 }
 
 void Servo_HoldPosition(void)
@@ -1241,8 +1921,12 @@ void Servo_HoldPosition(void)
   s_p_set = Servo_MotorToOut(Foc_EncoderGetPosition(&s_enc));
   s_v_set = 0.0f;
   s_v_max = CFG_POS_VMAX_DEFAULT;
+  s_direct_iq = 0U;
   s_t_ff = 0.0f;
   s_t_ref = 0.0f;
+  s_v_ff = 0.0f;
+  s_a_ref = 0.0f;
+  s_a_ready = 0U;
   s_vel_i = 0.0f;
   s_pos_i = 0.0f;
   if ((s_ctrl_mode == SERVO_CTRL_MOTION) || (s_ctrl_mode == SERVO_CTRL_POSITION))
@@ -1271,7 +1955,7 @@ void Servo_GetTelemetry(ServoTelemetry_t *out)
   out->t_ff = s_t_ff;
   out->t_ref = s_t_ref;
   out->p_act = Servo_MotorToOut(Foc_EncoderGetPosition(&s_enc));
-  out->v_act = Servo_MotorToOut(Foc_EncoderGetVelocity(&s_enc));
+  out->v_act = Servo_MotorToOut(Foc_EncoderGetControlVelocity(&s_enc));
   out->elec = Foc_EncoderGetElectrical(&s_enc);
   out->ia = s_cur.ia;
   out->ib = s_cur.ib;
@@ -1286,7 +1970,19 @@ void Servo_GetTelemetry(ServoTelemetry_t *out)
   Board_IrqUnlock(primask);
 }
 
-Foc_Encoder_t *Servo_GetEncoder(void)
+void Servo_GetDriveDiagnostic(ServoDriveDiagnostic_t *out)
+{
+  if (out == 0) { return; }
+
+  const uint32_t primask = Board_IrqLock();
+  out->encoder_raw = s_enc1_raw;
+  out->vd = s_d_out;
+  out->vq = s_q_out;
+  out->encoder_rejected = s_enc1_rejected;
+  Board_IrqUnlock(primask);
+}
+
+const Foc_Encoder_t *Servo_GetEncoder(void)
 {
   return &s_enc;
 }

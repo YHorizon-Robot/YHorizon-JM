@@ -1,13 +1,14 @@
 #include "foc_current.h"
 
 #include "config.h"
+#include "foc_section.h"
 
 #include <math.h>
 #include <string.h>
 
 /* Scale both axes together. Normalizing first avoids overflow for large but
  * finite commands and preserves the requested voltage/current direction. */
-static uint8_t Foc_CurrentLimitVector(float limit, float *d, float *q)
+YFOC_CCM static uint8_t Foc_CurrentLimitVector(float limit, float *d, float *q)
 {
   const float peak = fmaxf(fabsf(*d), fabsf(*q));
   float dn;
@@ -71,6 +72,7 @@ void Foc_CurrentInit(Foc_Current_t *cur, float r_ohm, float l_h, float bw_hz,
   }
   wc = FOC_TWO_PI * bw_hz;
   cur->kp_v = l_h * wc;
+  cur->kp_v_q = cur->kp_v;
   cur->ki_v = r_ohm * wc;
   if ((!isfinite(cur->kp_v)) || (!isfinite(cur->ki_v)))
   {
@@ -98,7 +100,7 @@ void Foc_CurrentInit(Foc_Current_t *cur, float r_ohm, float l_h, float bw_hz,
 /**
  * @brief  滤波 Id/Iq。系数不小于 1 时直接赋值，保证关闭滤波的板卡与原来逐位一致。
  */
-static void Foc_CurrentFilterDq(Foc_Current_t *cur, float id, float iq)
+YFOC_CCM static void Foc_CurrentFilterDq(Foc_Current_t *cur, float id, float iq)
 {
   if ((cur->i_lpf >= 1.0f) || (cur->i_lpf_ready == 0U))
   {
@@ -123,7 +125,7 @@ void Foc_CurrentReset(Foc_Current_t *cur)
   cur->iq_i = 0.0f;
 }
 
-void Foc_CurrentStep(Foc_Current_t *cur, float ia, float ib, float elec_rad,
+YFOC_CCM void Foc_CurrentStep(Foc_Current_t *cur, float ia, float ib, float elec_rad,
                      float id_ref, float iq_ref, float dt_s, uint8_t run_pi)
 {
   Foc_Dq_t dq;
@@ -197,7 +199,7 @@ void Foc_CurrentStep(Foc_Current_t *cur, float ia, float ib, float elec_rad,
 
   voltage_limit = cur->vbus_v * cur->v_lim;
   vd_p = cur->kp_v * id_err;
-  vq_p = cur->kp_v * iq_err;
+  vq_p = ((cur->kp_v_q > 0.0f) ? cur->kp_v_q : cur->kp_v) * iq_err;
   id_next = cur->id_i + (cur->ki_v * id_err * dt_s);
   iq_next = cur->iq_i + (cur->ki_v * iq_err * dt_s);
   vd_request = vd_p + id_next;

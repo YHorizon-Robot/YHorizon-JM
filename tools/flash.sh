@@ -5,11 +5,11 @@
 #
 #   ./tools/flash.sh
 #   ./tools/flash.sh --build
-#   ./tools/flash.sh --preset gd32f303-debug
+#   ./tools/flash.sh --preset YH_JM-debug
 
 set -euo pipefail
 
-PRESET="gd32f303"
+PRESET="YH_JM"
 ELF_FILE=""
 OPENOCD_EXE=""
 OPENOCD_SCRIPTS=""
@@ -59,7 +59,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "${PRESET}" in
-    gd32f303|gd32f303-debug|gd32f303-factory) ;;
+    YH_JM|YH_JM-debug|YH_JM-factory|YH-JM-6006|YH-JM-6012|YH-JM-4310|YH_JM2|YH_JM2-debug|YH_JM2-factory) ;;
     *)
         echo "unsupported preset: ${PRESET}" >&2
         exit 1

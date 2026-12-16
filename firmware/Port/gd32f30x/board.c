@@ -1,5 +1,6 @@
 #include "board.h"
 #include "adc.h"
+#include "bridge_kill.h"
 #include "clock_diag.h"
 #include "config.h"
 #include "current_sample_timing.h"
@@ -317,8 +318,36 @@ void Board_SystemReset(void)
   NVIC_SystemReset();
 }
 
+/** @brief IRC40K 频率上限，Hz（数据手册 30～60 kHz）。 */
+#define BOARD_IRC40K_MAX_HZ         (60000UL)
+/** @brief FWDGT 分频 64，重装值 12 位：最长约 4.3 s（按上限频率）。 */
+#define BOARD_FWDGT_DIV             (64UL)
+
+void Board_WatchdogStart(uint32_t min_timeout_ms)
+{
+  uint32_t reload = ((min_timeout_ms * (BOARD_IRC40K_MAX_HZ / 1000UL)) + BOARD_FWDGT_DIV - 1UL) /
+                    BOARD_FWDGT_DIV;
+  if (reload > 0x0FFFUL) { reload = 0x0FFFUL; }
+  if (reload == 0UL) { reload = 1UL; }
+  dbg_periph_enable(DBG_FWDGT_HOLD);
+  FWDGT_CTL = FWDGT_KEY_ENABLE;
+  FWDGT_CTL = FWDGT_WRITEACCESS_ENABLE;
+  FWDGT_PSC = FWDGT_PSC_DIV64;
+  FWDGT_RLD = RLD_RLD(reload);
+  while ((FWDGT_STAT & (FWDGT_STAT_PUD | FWDGT_STAT_RUD)) != 0U)
+  {
+  }
+  FWDGT_CTL = FWDGT_KEY_RELOAD;
+}
+
+void Board_WatchdogFeed(void)
+{
+  FWDGT_CTL = FWDGT_KEY_RELOAD;
+}
+
 void Error_Handler(void)
 {
+  Bridge_Kill();
   __disable_irq();
   while (1)
   {
