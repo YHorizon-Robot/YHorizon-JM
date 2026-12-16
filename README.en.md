@@ -9,7 +9,7 @@ Software is GPLv3. Hardware and project documentation are CERN-OHL-S. Both allow
 YHorizon-JM 的软件按 GPLv3、硬件与项目文档按 CERN-OHL-S 开源，遵守开源义务即可商用。希望闭源使用的，请联系微信 Yet_Latitude。欢迎转发、分享和宣传。
 -->
 
-## [Visit the YHorizon-JM website →](https://yhorizon.tech/jm/)
+## [YHORIZON · YH-R1 Robot Series](https://yhorizon.tech/)
 
 **[Illustrated assembly and commissioning](https://yhorizon.tech/jm/learn/)** · **[Buy actuators and accessories](https://yhorizon.tech/jm/buy.html)** · **[Performance test videos](https://yhorizon.tech/jm/#performance)**
 
@@ -58,6 +58,14 @@ YHorizon-JM is an open-source joint actuator. This branch provides GD32F303 firm
 ## Current actuator
 
 **[YH-JM2 (80 series)](mechanical/JM2/)** includes STEP models for the [full assembly](mechanical/JM2/asm/YH-JM2装配体开源版本.STEP), the WK5515H frameless motor subassembly and 24 individual parts (12 structural parts, 8 gears and 4 frameless motor parts); standard hardware is included inside the full assembly.
+
+<p align="center">
+  <img src="images/JM1-JM2-front.jpg" alt="YH-JM1 (left) and YH-JM2 (right) size comparison" width="52%"/>
+  <img src="images/JM1-JM2-driver.jpg" alt="YH-JM2 (top) and YH-JM1 (bottom) driver boards" width="38%"/>
+</p>
+<p align="center">
+  Left: YH-JM1 vs. YH-JM2 actuator comparison · Right: YH-JM2 (top) and YH-JM1 (bottom) driver boards
+</p>
 
 **YH-JM1** comes in two versions, the open-source production model and the Quanzhou CNC kit. The specifications, test results and build instructions below apply to JM1.
 

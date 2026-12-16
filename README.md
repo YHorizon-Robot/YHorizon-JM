@@ -9,7 +9,7 @@ YHorizon-JM 是一个源文件完全公开的开源关节电机项目：机械�
 YHorizon-JM is an open-source joint motor (robot actuator) with all source files published: mechanical CAD, EasyEDA Pro PCB project, schematic, Gerber, BOM, FOC firmware, a Rust host, and a communication SDK. Software is GPLv3; hardware and project documentation are CERN-OHL-S. Both allow commercial use if their obligations are met. A separate commercial license is available via WeChat Yet_Latitude. Sharing, reposting, and recommending this project is welcome.
 -->
 
-## [访问 YHorizon-JM 官网 →](https://yhorizon.tech/jm/)
+## [YHORIZON · YH-R1 机器人系列](https://yhorizon.tech/)
 
 **[图文装配与调试教学](https://yhorizon.tech/jm/learn/)** · **[购买整机与配件](https://yhorizon.tech/jm/buy.html)** · **[性能测试视频](https://yhorizon.tech/jm/#performance)**
 
@@ -57,6 +57,14 @@ YHorizon-JM 是开源关节电机。本分支提供 GD32F303 固件 1.8、Rust �
 ## 当前电机
 
 **[YH-JM2（80 系列）](mechanical/JM2/)** 提供[整机装配体](mechanical/JM2/asm/YH-JM2装配体开源版本.STEP)、WK5515H 无框电机子装配体和 24 个零件（12 个结构件、8 个齿轮、4 个无框电机零件）的 STEP 模型；标准件已包含在整机装配体中。
+
+<p align="center">
+  <img src="images/JM1-JM2-front.jpg" alt="YH-JM1（左）与 YH-JM2（右）整机尺寸对比" width="52%"/>
+  <img src="images/JM1-JM2-driver.jpg" alt="YH-JM2（上）与 YH-JM1（下）背面驱动板对比" width="38%"/>
+</p>
+<p align="center">
+  左：YH-JM1 与 YH-JM2 整机外观对比　｜　右：YH-JM2（上）与 YH-JM1（下）驱动板对比
+</p>
 
 **YH-JM1** 有量产机开源版本和套件用的铨州 CNC 版本。下文的整机参数、测试结果和复刻说明均适用于 JM1。
 
