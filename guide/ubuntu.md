@@ -20,7 +20,7 @@
 sudo apt-get install libudev1 libxkbcommon-x11-0 libx11-6 libxcursor1 libxi6 libxrandr2 libegl1 libgl1 libgl1-mesa-dri fonts-noto-cjk
 ```
 
-烧录页使用 SWD 探针时，当前用户要有该探针的 USB 权限。镜像用本仓库编译出的 `firmware/build/gd32f303/YHorizon-JM.bin`。
+烧录页使用 SWD 探针时，当前用户要有该探针的 USB 权限。镜像用本仓库编译出的 `firmware/build/YH_JM/YHorizon-JM.bin`（或 `YH_JM2` / `YH-JM-*` 对应预设产物）。
 
 ## CAN 与 SDK
 

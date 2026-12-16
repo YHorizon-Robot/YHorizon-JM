@@ -15,7 +15,7 @@ YHorizon-JM 的软件按 GPLv3、硬件与项目文档按 CERN-OHL-S 开源，�
 
 [Repository guides](guide/README.md) · [Illustrated host manual](host-rs/README.md)
 
-YHorizon-JM is an open-source joint actuator. This branch provides GD32F303 firmware 1.6, Rust host 0.3.0 and communication SDK 0.1.0 for Motor Protocol V1.0 over Classic CAN. For other protocols, firmware images and matching tools, see the [compatibility branch](https://github.com/YHorizon-Robot/YHorizon-JM/blob/jm1-motor-protocol-compat/host-rs/README.md).
+YHorizon-JM is an open-source joint actuator. This branch provides GD32F303 firmware 1.8, Rust host 0.4.0, and communication SDK 0.1.0 for [Motor CAN Protocol V1.0](sdk/protocol/Motor%20CAN%20Protocol%20V1.0.md) over Classic CAN (1.2 current extensions, 1.3 control extensions, 1.4 temperature/multi-turn warnings, 1.5 commissioning trials, 1.6 group sync, 1.7 unified 173-word parameter record, 1.8 real-time command lease and per-board current limits). For other protocols, firmware images, and matching tools, see the [compatibility branch](https://github.com/YHorizon-Robot/YHorizon-JM/blob/jm1-motor-protocol-compat/host-rs/README.md).
 
 > **This project is published under open-source licenses.**
 > Mechanical, electronics, firmware, and SDK sources are all published.
@@ -82,7 +82,24 @@ Both JM1 versions share the same dimensions and electronics.
 | MCU | GD32F303CCT6, 112 MHz |
 | Power stage | FD6288 three-phase driver |
 | Bus | Classic CAN 2.0, 1 Mbps, Motor Protocol V1.0 |
-| Control | Firmware 1.6. The current inner loop is usable and is the default; a voltage inner loop remains available. Motion / velocity / position, plus group sync for 1–16 axes |
+| Control | Firmware 1.8. Current inner loop is enabled by default on all variants; a voltage inner loop remains available. Enters `RUNNING` after power-up calibration or Flash load and enables the bridge upon receiving a valid real-time command. Supports motion / velocity / position / direct Iq, plus group sync for 1–16 axes |
+
+#### Firmware boards and motor presets
+
+One shared `App/`, `Foc/`, protocol, [`host-rs`](host-rs) host, and [`sdk`](sdk) communication library, selected via CMake presets. Board and motor differences live in `firmware/Boards/<board>/board_config.h`:
+
+| Preset | Board | Motor & feedback configuration |
+| --- | --- | --- |
+| `YH_JM` | YH_JM | Original WK4310, 8:1, dual MT6701 encoders, 30/31-tooth vernier |
+| `YH-JM-6006` | YH_JM | 6:1, motor-side single encoder, 14 pole pairs, phase R 0.33 Ω, phase L 305 µH |
+| `YH-JM-6012` | YH_JM | 7.75:1, motor-side primary encoder only, 14 pole pairs, vernier disabled |
+| `YH-JM-4310` | YH_JM | 10:1, motor-side single encoder, 14 pole pairs, line-to-line R 1.90 Ω (phase R 0.95 Ω), phase L 668 µH |
+| `YH_JM2` | YH_JM2 | GD32F303, 8 MHz crystal, KTH7812, dual encoders, gear ratio 31 |
+| `YH_JM-factory` / `YH_JM2-factory` | YH_JM / YH_JM2 | Factory self-test for the dual-encoder boards |
+
+`YH-JM-6006`, `YH-JM-6012`, and `YH-JM-4310` share the `YH_JM` GD32F303 MCU, 32 MHz crystal, and MT6701 interface. Build using the full preset name (e.g. `.\tools\build.ps1 -Preset YH-JM-6012`). When flashing via the host, select the physical board `YH_JM` and choose the variant firmware (e.g. `firmware/build/YH-JM-6012/YHorizon-JM.bin`). Initial current PI gains are computed from a 300 Hz bandwidth and each motor's phase R/L; once peak-Iq `Kt` (Nm/A) is measured, set `CFG_MOTOR_KT_NM_A` in `firmware/Boards/<variant>/board_config.h` and rebuild. Direct Iq, velocity, and position modes work when `Kt` is 0; Nm torque feedback, feedforward, and impedance control require a valid `Kt`.
+
+To add a new board or motor variant, copy a directory under `firmware/Boards/`, edit `board_config.h` and `board.cmake`, and add a preset in `firmware/CMakePresets.json`.
 
 **64 V hardware revision.** The published BOM uses six HSBB6066 power MOSFETs (Q1–Q6), whose absolute maximum drain-source voltage is 60 V. A design targeting a 64 V bus requires MOSFETs with sufficient voltage margin. Check the ratings of the bus capacitors, protection devices and power supplies, and measure switching and regenerative voltage peaks before specifying the revised board’s operating limit. [Driver BOM](hardware/bom/BOM_YHorizon-JM.xlsx) · [MOSFET datasheet](https://atta.szlcsc.com/upload/public/pdf/source/20260204/C199340FEBF356CDA717DBD1EAA96350.pdf)
 
@@ -92,7 +109,14 @@ See the [website performance section](https://yhorizon.tech/jm/#performance) for
 
 ### Current loop
 
-Firmware 1.6 enables the current inner loop by default on YH_JM. The FOC controller runs d- and q-axis current PI control at 20 kHz and adjusts PWM using measured current. In normal operation, the d-axis target is zero and the q-axis current `Iq` tracks `Iq_ref`, the current corresponding to the torque command. The board defaults are a 425 Hz PI design bandwidth and a 1.5 kHz current-feedback low-pass cutoff.
+Firmware 1.8 enables the current inner loop by default (`CFG_INNER_LOOP_CURRENT` in `firmware/App/config.h`; voltage inner loop remains selectable):
+
+- **Voltage inner loop:** 20 kHz `Vd=0`, `Vq = closed_loop_dir * t_ref`, inverse Park + SVPWM, with `Vd/Vq` slew-rate limit `CFG_V_SLEW_PU_S`. Phase currents are still sampled and transformed for observation.
+- **Current inner loop:** `Iq_ref = t_ref * (I_LIMIT / V_LIMIT)`, `Id_ref=0`, 20 kHz `Id/Iq` PI outputs `Vd/Vq` to drive PWM (open-loop and calibration voltage paths are unaffected). `CFG_V_LIMIT=0.45` is the phase voltage space-vector magnitude ratio to `Vbus` (theoretical peak line-to-line voltage `sqrt(3) × 0.45 × Vbus`), leaving a clean low-side current-sampling window.
+
+Switch inner loops at runtime via CAN `SET_INNER_LOOP` or the host Current tab; switching disables the bridge, clears active targets/integrators, and resets outer-loop gains until a new command arrives. Current PI is computed from each motor's phase R/L and design bandwidth (`Kp = L·2πf`, `Ki = R·2πf`): `YH_JM` defaults to 425 Hz (350 Hz when early PWM loading is disabled) with a 1.5 kHz current-feedback low-pass cutoff; `YH_JM2` and the three new variants default to 300 Hz. Integrators are stored in volts and divided by measured `Vbus` to per-unit, with radial clamping and conditional anti-windup (invalid `Vbus` never substitutes a nominal value). Full-scale current limit is 20 A (per-board `CFG_I_MAX_A = min(2 × rated, 20 A)` with I²t thermal derating), and command slew rate is 1000 A/s.
+
+All variants enable stationary, bridge-disabled current-zero tracking: power-up keeps a floating-point mean, and online updates require a continuous 200 ms stationary window plus 512 valid samples without motion, missing samples, or abnormal variance.
 
 **Bench results.** On the same unloaded JM1, each PI setting was tested with 12 d-axis steps at ±0.28 A, sampled at 20 kHz. The 425 Hz setting reached a **0.34 ms** 10%–90% rise time (0.92 ms at 350 Hz), with **8.2%** overshoot in the first 3 ms. After averaging the feedback in 1 ms bins, the median steady-state standard deviation was **12.3 mA** at 425 Hz (14.3 mA at 350 Hz). In this small-current test, the response was faster and the steady-state variation was lower.
 
@@ -112,15 +136,21 @@ In the host, read `Id`, `Iq`, `Iq_ref` and the q-axis voltage output `Vq` under 
   Rust host. 1 select a node, 2 send a target, 3 current-loop readings, 4 live plot
 </p>
 
-After changing motors, run [commissioning](guide/commissioning.md) and read back the phase resistance, d/q inductance and current PI gains. Use the host to switch between current and voltage inner loops at runtime. [Current loop guide](guide/current-loop.md)
+After changing motors or disassembling the encoder, run [commissioning](guide/commissioning.md) and read back the phase resistance, d/q inductance and current PI gains. Use the host to switch between current and voltage inner loops at runtime. [Current loop guide](guide/current-loop.md)
 
-### Vernier encoder
+### Encoders and power-up homing
 
-At power-up the two MT6701 encoders resolve the motor-shaft turn using the 30/31-tooth gear pair. The pattern repeats after 31 motor turns. With the 8:1 reduction this gives a total span of 3.875 output turns, or about 1.94 turns on either side of a centered zero. Use the central three output turns if travel margin is needed. Once initialized, the firmware tracks motion continuously with the motor encoder.
+On `YH_JM` and `YH_JM2`, the two single-turn encoders resolve the motor-shaft turn via the 30/31-tooth vernier gear pair (31 motor turns total), divided by the gear ratio (`8` for `YH_JM`, `31` for `YH_JM2`) to obtain output-shaft position. This gives a theoretical span of 3.875 output turns on `YH_JM` (±1.94 turns around a centered zero; use the central 3 turns for margin) and ±0.5 turns on `YH_JM2`. `SET_ZERO` zeros the current output-shaft position in Flash and sets the target to the current angle to avoid startup jumps.
 
-Protocol: [`sdk/protocol/Motor CAN Protocol V1.0.en.md`](sdk/protocol/Motor%20CAN%20Protocol%20V1.0.en.md).
+Vernier resolution runs only at power-up, picking the equivalent turn nearest to the saved zero; during operation, position is accumulated solely by the motor-side encoder. If vernier resolution fails at startup, status frame bit4 is set without latching a fault, and the firmware can automatically re-resolve while disabled and idle. Calibration on `YH_JM`/`YH_JM2` sweeps one full motor turn in each direction (~15 s) to measure and save the second-encoder offset.
 
-Group sync is implemented on Classic CAN in firmware 1.6. See [Multi-axis position sync](guide/multi-axis.md) (Chinese). A later revision still plans to move the MCU to **GD32C113** for **CAN FD**.
+`YH-JM-6006`, `YH-JM-6012`, and `YH-JM-4310` use only the motor-side encoder: at power-up they resolve to the nearest motor single-turn equivalent angle around the saved zero (±30°, ±23.23°, and ±18° at the output shaft respectively) and accumulate turns during operation, so multi-turn position is not preserved across power cycles. `YH-JM-6012` disables the legacy 32/31 vernier by default; when upgrading from older dual-encoder firmware, re-run full encoder auto-calibration so the legacy vernier flag is cleared upon saving.
+
+Normal `YH_JM`/`YH_JM2` firmware halts initialization if the external crystal or PLL fails to lock (only factory presets continue on IRC8M fallback for diagnostics). `CFG_POLE_PAIRS` is only the initial sweep reference; runtime uses the saved pole-pair count.
+
+Protocol: [`sdk/protocol/Motor CAN Protocol V1.0.en.md`](sdk/protocol/Motor%20CAN%20Protocol%20V1.0.en.md) ([中文](sdk/protocol/Motor%20CAN%20Protocol%20V1.0.md)).
+
+Group sync is implemented on Classic CAN (1–16 axes, 200 Hz sync and per-axis feedback). See [Multi-axis position sync](guide/multi-axis.md) (Chinese). A later revision still plans to move the MCU to **GD32C113** for **CAN FD**.
 
 ## Build one
 
@@ -203,24 +233,40 @@ Use of the project must meet the GPLv3 and CERN-OHL-S obligations. To keep deriv
 | `hardware/schematic/` | Schematics |
 | `hardware/fabrication/` | Board fabrication files |
 | `hardware/bom/` | Electronics BOM |
-| `firmware/` | GD32F303 firmware 1.6. Board parameters live in `firmware/Boards/YH_JM/` |
-| `host-rs/` | Rust host 0.3.0. Illustrated guide: `host-rs/README.md` |
+| `firmware/` | GD32F303 firmware 1.8 (`App/`, `Foc/`, `Boards/`, `Port/`, `Drivers/`, `Hw/`; board configs in `firmware/Boards/<board>/board_config.h`) |
+| `host-rs/` | Rust host 0.4.0. Illustrated guide: `host-rs/README.md` |
 | `sdk/` | Communication SDK 0.1.0, for your own control program |
-| `sdk/protocol/` | Motor Protocol V1.0 |
+| `sdk/protocol/` | Motor Protocol V1.0 & `yfoc_protocol.toml` |
 | `guide/` | Engineering guides: current loop, commissioning, group sync and Ubuntu |
-| `tools/` | Setup, build and flash scripts |
+| `tools/` | Setup, build, flash, protocol generation and SDK packaging scripts |
+| `tests/` | Host regression tests for firmware logic and NV/calibration |
 | `images/` | Exploded view, production-unit photos, axial section, CNC order notes |
 
 ## Firmware
 
-Requires `arm-none-eabi-gcc` plus CMake and Ninja. Output: `firmware/build/gd32f303/YHorizon-JM.elf`. In CLion, open `firmware/` and select preset `gd32f303`.
+Requires `arm-none-eabi-gcc` plus CMake and Ninja. On a new machine run the one-click setup script first (or double-click `tools\setup-env.cmd`; `-Build` builds immediately after setup). In CLion, open `firmware/` and select the CMake preset matching your motor variant (e.g. `YH_JM`, `YH-JM-6006`, `YH-JM-6012`, `YH-JM-4310`, `YH_JM2`, `YH_JM-factory`, `YH_JM2-factory`). Output: `firmware/build/<preset>/YHorizon-JM.elf` and `.bin`.
 
 Windows:
 
 ```powershell
 .\tools\setup-env.ps1
-.\tools\build.ps1
-.\tools\flash.ps1
+.\tools\build.ps1 -Preset YH_JM
+.\tools\flash.ps1 -Preset YH_JM
+```
+
+Common preset examples:
+
+```powershell
+.\tools\build.ps1 -Preset YH-JM-6012
+.\tools\flash.ps1 -BuildBeforeFlash
+.\tools\flash.ps1 -Preset YH_JM-debug
+```
+
+If `cmake` and `ninja` are already in `PATH`:
+
+```bash
+cmake --preset YH_JM
+cmake --build --preset YH_JM
 ```
 
 Ubuntu:
@@ -232,28 +278,74 @@ Ubuntu:
 ./tools/run-gui.sh
 ```
 
-The debug probe is CMSIS-DAP over SWD. Distro OpenOCD usually has no `gd32f30x` driver; the script falls back to `tools/openocd-gd32f303-stm32f1x.cfg` (256 KB, no `mass_erase`). The factory self-test firmware uses preset `gd32f303-factory`.
+The debug probe is CMSIS-DAP over SWD. Distro OpenOCD usually has no `gd32f30x` driver; the script falls back to `tools/openocd-gd32f303-stm32f1x.cfg` (256 KB, no `mass_erase`). Never run `stm32f1x mass_erase` on GD32F303. Pass `-OpenOcdExe` / `-OpenOcdScripts` to use a GD32EB OpenOCD build with `gd32f30x`.
 
-Motor parameters are in `firmware/Boards/YH_JM/board_config.h`. To change the power-up default, set `CFG_INNER_LOOP` in `firmware/App/config.h` and rebuild.
+Board parameters live in `firmware/Boards/<board>/board_config.h`, and shared control/protection settings live in `firmware/App/config.h` (including `CFG_INNER_LOOP`, `CFG_I_TRIP_A`, and command lease settings).
+
+### YH_JM hardware pinout & sampling
+
+MCU: **GD32F303CCT6** (Cortex-M4F, 256 KB Flash / 48 KB SRAM), netlist matching `F303__C`.
+
+| Function | Pins |
+| --- | --- |
+| TIMER0 PWM high-side | PA8 / PA9 / PA10 (`INHA/B/C`) |
+| TIMER0 PWM low-side | PB13 / PB14 / PB15 (`INLA/B/C`) |
+| SPI0 motor encoder U10 | PA5 SCK / PA6 MISO / CS=PA4 (MOSI=PA7 test point only) |
+| SPI2 vernier encoder U8 | PB3 SCK / PB4 MISO / CS=PA15 (MOSI=PB5 test point only; JTAG off, SWD kept) |
+| Phase currents | PA0 CURA / PA1 CURB, low-side 1 mΩ × CSA×20, ADC0 injected group, TIMER0 CH3 valley trigger |
+| Bus voltage | PB0 / ADC0_IN8, `R1=100k / R3=3.3k`, `Vbus = Vadc × 31.303` |
+| CAN0 | PB8 RX / PB9 TX (`GPIO_CAN_PARTIAL_REMAP`), Classic 1 Mbps |
+| LED_STA | PC13 active-low; blinks node ID in normal operation (tens long + units short) |
+| KEY button | PB1 pull-up, active-low; hold 2 s to enter ID edit, short press +1, hold again to save & reset |
+| Clock | HXTAL 32 MHz → 112 MHz (`(32 MHz / 2) * 7`) |
+| Board NTC | PA3, 10 kΩ pull-up + SDNT1608X103F3950FTF (optional; disabled if unpopulated) |
+| Reserved | PB10/11 USART2, PB6/7 I2C, PA11/12 USB |
+
+PWM is 20 kHz center-aligned; TIMER5 runs the 4 kHz control loop. Bus voltage uses ADC0 regular group (~5 ms). Phase currents use ADC0 injected group triggered by TIMER0 CH3 ~2 µs after the PWM valley (CH3 output disabled, PA11 unaffected). Board NTC uses ADC1 regular group (~100 ms).
+
+### Power-up calibration, NV storage & commissioning
+
+Calibration and motor parameters load from the last four 2 KB Flash pages (`cal0`, `param1`, `param0`, `cal1`; see `firmware/Hw/include/nv_layout.h`), alternating between slots by generation counter with full CRC. Calibration record V5 (48 bytes) stores alignment, node ID, and mechanical zero; parameter record `YCM3` stores 173 words (144 words of gains/cogging table + `PRF2` mechanical parameters). Legacy V1–V4 calibration records and `YCM2` pages are no longer loaded after upgrading; re-commission and save via the Rust host. Built-in flashing protects these four pages by default.
+
+One-click commissioning (`ATN2`, `auto`) runs current-zero calibration, Rs/L, current loop, encoder & eccentricity, flux linkage, inertia/friction/cogging, and outer-loop tuning, staging results in RAM for review before clicking Save & Readback (or `--commission auto --commission-arm --commission-save` on CLI). Standalone `encoder-auto` / `encoder-comp-auto` save encoder calibration immediately upon passing verification. See [commissioning](guide/commissioning.md) for acceptance criteria and per-motor notes.
+
+### Control, CAN protocol & debugging
+
+4 kHz control law by active mode (`MOTION_MODE` at power-up; `SET_CONTROL_MODE` disables bridge and clears integrators until a new real-time command arrives; real-time command lease defaults to 50 ms):
+
+```text
+MOTION:   t_ref = NmToPu(Kd*(v_set - v_act) + Kp*(p_set - p_act) + Torque_Nm)
+VELOCITY: t_ref = Kp_v*e_v + Ki_v*∫e_v dt          (integral clamped to ±V_LIMIT)
+POSITION: v_ref = Kp_p*e_p + Ki_p*∫e_p dt - Kd_p*v_act
+          v_ref = clamp(v_ref, ±vmax)
+          inner loop shares VELOCITY PI (outer integral freezes on inner saturation)
+t_ref = clamp(t_ref, -V_LIMIT, +V_LIMIT)
+```
+
+Velocity estimation uses 20 kHz differentiated electrical angle through a 500 Hz 2nd-order Butterworth filter (`CFG_VEL_LPF_HZ`) for FOC/protection, plus a 200 Hz 2nd-order PLL for the outer loop. Classic CAN 1 Mbps (little-endian, Node ID 1–63) carries Motion (`0x100+ID`), Velocity (`0x140+ID`), Gains (`0x180+ID`), Position (`0x1C0+ID`), Group Sync (`0x080`), Management (`0x200+ID`), ACK (`0x280+ID`), Motion Feedback (`0x300+ID`), Status (`0x380+ID`), Current State (`0x400+ID`), Current Config (`0x440+ID`), Commissioning (`0x480+ID`), Direct Iq (`0x4C0+ID`), Sync Reply/Feedback (`0x500+ID`/`0x540+ID`), and Drive Diagnostics (`0x580+ID`).
+
+Debug output uses SEGGER RTT over SWD (JTAG disabled; PA15/PB3/PB4 used by SPI2; do not use SWO). Three-phase software overcurrent threshold `CFG_I_TRIP_A` defaults to `min(1.5 × CFG_I_MAX_A, 30 A)`; current-sense fault, consecutive encoder errors, or closed-loop bus fault disables the bridge and latches a fault (software checks do not replace hardware short-circuit protection).
 
 ## Host
 
-The host is [`host-rs`](host-rs), written in Rust and egui, matching firmware 1.6. It covers motor control, flashing, calibration and parameter identification, and multi-axis sync. The motor-page figure above is this program. Steps and the rest of the screenshots are in [host-rs/README.md](host-rs/README.md). Ubuntu and SocketCAN: [guide/ubuntu.md](guide/ubuntu.md). Commissioning: [guide/commissioning.md](guide/commissioning.md).
+The host is [`host-rs`](host-rs), written in Rust and egui, matching firmware 1.8 (current version 0.4.0). Without arguments it opens the GUI with Motor, Flash, Commissioning, and Multi-Axis Sync tabs. For JM1 flashing, select `YH_JM` and the matching firmware image (e.g. `firmware/build/YH_JM/YHorizon-JM.bin`); embedded board identifiers prevent flashing a mismatched board. See [host-rs/README.md](host-rs/README.md), [guide/ubuntu.md](guide/ubuntu.md), and [guide/commissioning.md](guide/commissioning.md). This main branch host speaks Motor CAN Protocol V1.0 only; see the compatibility branch for RS05/DM4310 notes.
 
 ```powershell
 cargo build --release --locked --manifest-path host-rs/Cargo.toml -p yfoc-host
 .\host-rs\target\release\yfoc-host.exe
+.\host-rs\target\release\yfoc-host.exe --list-can
+.\host-rs\target\release\yfoc-host.exe --interface pcan --channel PCAN_USBBUS1 --scan
 .\host-rs\target\release\yfoc-host.exe --interface pcan --channel PCAN_USBBUS1 --id 1 --status
 ```
 
 ```bash
 cargo build --release --locked --manifest-path host-rs/Cargo.toml -p yfoc-host
 sudo ip link set can0 up type can bitrate 1000000
-./host-rs/target/release/yfoc-host --interface socketcan --channel can0 --id 1 --status
+./host-rs/target/release/yfoc-host --interface socketcan --channel can0 --id 1 --run --pos 0 --vel 10
 ./tools/run-gui.sh
 ```
 
-On Windows, install [PCAN-Basic](https://www.peak-system.com/products/software/development-packages/pcan-basic/) before opening PCAN.
+On Windows, install [PCAN-Basic](https://www.peak-system.com/PCAN-Basic.239.0.html) before opening PCAN (a second USB adapter is usually `PCAN_USBBUS2`). Linux uses SocketCAN; macOS/serial adapters use `slcan`. Use `--list-can` to probe available channels.
 
 ## SDK
 
