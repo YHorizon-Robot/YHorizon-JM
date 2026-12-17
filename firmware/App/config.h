@@ -46,7 +46,7 @@ extern "C" {
 #define CFG_MOTOR_KT_NM_A           (0.0f)
 #endif
 /**
- * @brief 关节电机额定相电流峰值，单位 A。校准锁轴取其中的 25%。
+ * @brief 关节电机额定相电流峰值，单位 A。校准锁轴默认取其中的 25%。
  *        各板按 24 V 和相电阻覆盖，未单独给出时用 3 A。
  */
 #ifndef CFG_MOTOR_RATED_A
@@ -197,6 +197,10 @@ CFG_STATIC_ASSERT(CFG_CUR_KI_MAX / YP_CUR_KI_LSB <= YP_U16_MAX, "current Ki max 
 /** @brief 一键辨识的闭环 iq 上限，A。I/f 强拖要用到额定电流的 35%。 */
 #ifndef CFG_TUNE_PIPE_I_A
 #define CFG_TUNE_PIPE_I_A           CFG_MIN(4.5f, CFG_I_MAX_A)
+#endif
+/** @brief 一键辨识锁轴电流，仍受流水线的绝对上下限约束。 */
+#ifndef CFG_TUNE_LOCK_I_A
+#define CFG_TUNE_LOCK_I_A           (0.25f * CFG_MOTOR_RATED_A)
 #endif
 /** @brief 一键校准的静止判定使用 9 ms 位置差分，避免高频测速噪声反复打断等待。 */
 #ifndef CFG_TUNE_SETTLE_DIFF
@@ -361,11 +365,20 @@ static inline float Cfg_PuToNm(float pu)
 #define CFG_I2T_TAU_S               (60.0f)
 #endif
 /** @brief x 达到该值时电流上限降到额定，报 CURRENT_LIMIT_ACTIVE。 */
+#ifndef CFG_I2T_FOLD
 #define CFG_I2T_FOLD                (1.0f)
+#endif
 /** @brief x 低于该值时撤销降额；过载故障也要冷却到此值以下才能清除。 */
 #define CFG_I2T_RELEASE             (0.9f)
 /** @brief x 达到该值时跳 STALL_OVERLOAD。降额后仍持续超额（如电压模式、堵转反电势）才会到达。 */
 #define CFG_I2T_TRIP                (1.2f)
+
+CFG_STATIC_ASSERT(CFG_I2T_TAU_S > CFG_CTRL_DT_S &&
+                  CFG_I2T_RELEASE < CFG_I2T_FOLD && CFG_I2T_FOLD < CFG_I2T_TRIP,
+                  "thermal fold must lie between release and overload trip");
+CFG_STATIC_ASSERT(CFG_I_MAX_A > 0.0f && CFG_I_MAX_A <= CFG_I_LIMIT_A &&
+                  CFG_I_MAX_A < CFG_I_TRIP_A && CFG_I_TRIP_A <= CFG_I_TRIP_HW_A,
+                  "invalid command or phase trip current");
 
 /**
  * @brief 板载 NTC（PA3）温度。没焊 NTC 的板子上电探测后不再采样，温度报 0，不报警告和故障。

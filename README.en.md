@@ -57,7 +57,7 @@ YHorizon-JM is an open-source joint actuator. This branch provides GD32F303 firm
 
 ## Current actuator
 
-**[YH-JM2 (80 series)](mechanical/JM2/)** includes STEP models for the [full assembly](mechanical/JM2/asm/YH-JM2装配体开源版本.STEP), the WK5515H frameless motor subassembly and 24 individual parts (12 structural parts, 8 gears and 4 frameless motor parts); standard hardware is included inside the full assembly.
+**[YH-JM2 (80 series)](mechanical/JM2/)** includes STEP models for the [full assembly](mechanical/JM2/asm/YH-JM2装配体开源版本.STEP), the WK5515H frameless motor subassembly and 24 individual parts (12 structural parts, 8 gears and 4 frameless motor parts; standard hardware is included inside the full assembly), along with driver hardware files: [EasyEDA Pro project](hardware/JM2/ProPrj_YH-JM2.epro2), [schematic PDF](hardware/JM2/SCH_YH-JM2.pdf), [Gerber](hardware/JM2/Gerber_YH-JM2.zip), and [BOM](hardware/JM2/BOM_YH-JM2.xlsx).
 
 <p align="center">
   <img src="images/JM1-JM2-front.jpg" alt="YH-JM1 (left) and YH-JM2 (right) size comparison" width="52%"/>
@@ -98,18 +98,18 @@ One shared `App/`, `Foc/`, protocol, [`host-rs`](host-rs) host, and [`sdk`](sdk)
 
 | Preset | Board | Motor & feedback configuration |
 | --- | --- | --- |
-| `YH_JM` | YH_JM | Original WK4310, 8:1, dual MT6701 encoders, 30/31-tooth vernier |
+| `YH_JM` | YH_JM | Original WK4310, 8:1, dual MT6701 encoders, 30/31-tooth vernier, phase R 3.01 Ω, [3.2 A short-term / 1.7 A derated](guide/current-loop.md#jm-电流限制) |
 | `YH-JM-6006` | YH_JM | 6:1, motor-side single encoder, 14 pole pairs, phase R 0.33 Ω, phase L 305 µH |
 | `YH-JM-6012` | YH_JM | 7.75:1, motor-side primary encoder only, 14 pole pairs, vernier disabled |
 | `YH-JM-4310` | YH_JM | 10:1, motor-side single encoder, 14 pole pairs, line-to-line R 1.90 Ω (phase R 0.95 Ω), phase L 668 µH |
-| `YH_JM2` | YH_JM2 | GD32F303, 8 MHz crystal, KTH7812, dual encoders, gear ratio 31 |
+| `YH_JM2` | YH_JM2 | GD32F303, 8 MHz crystal, KTH7812, dual encoders, total gear ratio 240/7 (~34.286) |
 | `YH_JM-factory` / `YH_JM2-factory` | YH_JM / YH_JM2 | Factory self-test for the dual-encoder boards |
 
 `YH-JM-6006`, `YH-JM-6012`, and `YH-JM-4310` share the `YH_JM` GD32F303 MCU, 32 MHz crystal, and MT6701 interface. Build using the full preset name (e.g. `.\tools\build.ps1 -Preset YH-JM-6012`). When flashing via the host, select the physical board `YH_JM` and choose the variant firmware (e.g. `firmware/build/YH-JM-6012/YHorizon-JM.bin`). Initial current PI gains are computed from a 300 Hz bandwidth and each motor's phase R/L; once peak-Iq `Kt` (Nm/A) is measured, set `CFG_MOTOR_KT_NM_A` in `firmware/Boards/<variant>/board_config.h` and rebuild. Direct Iq, velocity, and position modes work when `Kt` is 0; Nm torque feedback, feedforward, and impedance control require a valid `Kt`.
 
 To add a new board or motor variant, copy a directory under `firmware/Boards/`, edit `board_config.h` and `board.cmake`, and add a preset in `firmware/CMakePresets.json`.
 
-**64 V hardware revision.** The published BOM uses six HSBB6066 power MOSFETs (Q1–Q6), whose absolute maximum drain-source voltage is 60 V. A design targeting a 64 V bus requires MOSFETs with sufficient voltage margin. Check the ratings of the bus capacitors, protection devices and power supplies, and measure switching and regenerative voltage peaks before specifying the revised board’s operating limit. [Driver BOM](hardware/bom/BOM_YHorizon-JM.xlsx) · [MOSFET datasheet](https://atta.szlcsc.com/upload/public/pdf/source/20260204/C199340FEBF356CDA717DBD1EAA96350.pdf)
+**64 V hardware revision.** The published BOM uses six HSBB6066 power MOSFETs (Q1–Q6), whose absolute maximum drain-source voltage is 60 V. A design targeting a 64 V bus requires MOSFETs with sufficient voltage margin. Check the ratings of the bus capacitors, protection devices and power supplies, and measure switching and regenerative voltage peaks before specifying the revised board’s operating limit. [Driver BOM](hardware/JM1/BOM_YH-JM1.xlsx) · [MOSFET datasheet](https://atta.szlcsc.com/upload/public/pdf/source/20260204/C199340FEBF356CDA717DBD1EAA96350.pdf)
 
 The assembly section below links to the earlier 3 N·m test on the D57 prototype.
 
@@ -122,7 +122,7 @@ Firmware 1.8 enables the current inner loop by default (`CFG_INNER_LOOP_CURRENT`
 - **Voltage inner loop:** 20 kHz `Vd=0`, `Vq = closed_loop_dir * t_ref`, inverse Park + SVPWM, with `Vd/Vq` slew-rate limit `CFG_V_SLEW_PU_S`. Phase currents are still sampled and transformed for observation.
 - **Current inner loop:** `Iq_ref = t_ref * (I_LIMIT / V_LIMIT)`, `Id_ref=0`, 20 kHz `Id/Iq` PI outputs `Vd/Vq` to drive PWM (open-loop and calibration voltage paths are unaffected). `CFG_V_LIMIT=0.45` is the phase voltage space-vector magnitude ratio to `Vbus` (theoretical peak line-to-line voltage `sqrt(3) × 0.45 × Vbus`), leaving a clean low-side current-sampling window.
 
-Switch inner loops at runtime via CAN `SET_INNER_LOOP` or the host Current tab; switching disables the bridge, clears active targets/integrators, and resets outer-loop gains until a new command arrives. Current PI is computed from each motor's phase R/L and design bandwidth (`Kp = L·2πf`, `Ki = R·2πf`): `YH_JM` defaults to 425 Hz (350 Hz when early PWM loading is disabled) with a 1.5 kHz current-feedback low-pass cutoff; `YH_JM2` and the three new variants default to 300 Hz. Integrators are stored in volts and divided by measured `Vbus` to per-unit, with radial clamping and conditional anti-windup (invalid `Vbus` never substitutes a nominal value). Full-scale current limit is 20 A (per-board `CFG_I_MAX_A = min(2 × rated, 20 A)` with I²t thermal derating), and command slew rate is 1000 A/s.
+Switch inner loops at runtime via CAN `SET_INNER_LOOP` or the host Current tab; switching disables the bridge, clears active targets/integrators, and resets outer-loop gains until a new command arrives. Current PI is computed from each motor's phase R/L and design bandwidth (`Kp = L·2πf`, `Ki = R·2πf`): `YH_JM` defaults to 350 Hz with a 1.5 kHz current-feedback low-pass cutoff; `YH_JM2` and the three new variants default to 300 Hz. Integrators are stored in volts and divided by measured `Vbus` to per-unit, with radial clamping and conditional anti-windup (invalid `Vbus` never substitutes a nominal value). Protocol full-scale current limit is 20 A (`YH_JM` configures `I_max = 3.2 A` derating to `1.7 A`; other boards use `CFG_I_MAX_A = min(2 × rated, 20 A)` with I²t thermal derating), and command slew rate is 1000 A/s.
 
 All variants enable stationary, bridge-disabled current-zero tracking: power-up keeps a floating-point mean, and online updates require a continuous 200 ms stationary window plus 512 valid samples without motion, missing samples, or abnormal variance.
 
@@ -148,7 +148,7 @@ After changing motors or disassembling the encoder, run [commissioning](guide/co
 
 ### Encoders and power-up homing
 
-On `YH_JM` and `YH_JM2`, the two single-turn encoders resolve the motor-shaft turn via the 30/31-tooth vernier gear pair (31 motor turns total), divided by the gear ratio (`8` for `YH_JM`, `31` for `YH_JM2`) to obtain output-shaft position. This gives a theoretical span of 3.875 output turns on `YH_JM` (±1.94 turns around a centered zero; use the central 3 turns for margin) and ±0.5 turns on `YH_JM2`. `SET_ZERO` zeros the current output-shaft position in Flash and sets the target to the current angle to avoid startup jumps.
+On `YH_JM` and `YH_JM2`, the two single-turn encoders resolve the motor-shaft turn via the 30/31-tooth vernier gear pair (31 motor turns total), divided by the gear ratio (`8` for `YH_JM`, `240/7` for `YH_JM2`) to obtain output-shaft position. This gives a theoretical span of 3.875 output turns on `YH_JM` (±1.94 turns around a centered zero; use the central 3 turns for margin) and about ±0.452 turns (±162.75°) on `YH_JM2`. `SET_ZERO` zeros the current output-shaft position in Flash and sets the target to the current angle to avoid startup jumps.
 
 Vernier resolution runs only at power-up, picking the equivalent turn nearest to the saved zero; during operation, position is accumulated solely by the motor-side encoder. If vernier resolution fails at startup, status frame bit4 is set without latching a fault, and the firmware can automatically re-resolve while disabled and idle. Calibration on `YH_JM`/`YH_JM2` sweeps one full motor turn in each direction (~15 s) to measure and save the second-encoder offset.
 
@@ -165,7 +165,8 @@ Group sync is implemented on Classic CAN (1–16 axes, 200 Hz sync and per-axis 
 Start from the BOMs. Do not order from other files first:
 
 - The [mechanical BOM](mechanical/JM1/bom/README.md) and [purchasing spreadsheet](mechanical/JM1/bom/组装购买清单.xlsx) list structural parts, gears, standard hardware specifications and selected purchase links.
-- Driver electronics: [`hardware/bom/BOM_YHorizon-JM.xlsx`](hardware/bom/BOM_YHorizon-JM.xlsx)
+- JM1 driver electronics: [`hardware/JM1/BOM_YH-JM1.xlsx`](hardware/JM1/BOM_YH-JM1.xlsx)
+- JM2 driver electronics: [`hardware/JM2/BOM_YH-JM2.xlsx`](hardware/JM2/BOM_YH-JM2.xlsx)
 
 Gears and structural parts from the two sets do not mix.
 
@@ -186,7 +187,8 @@ Gears and structural parts from the two sets do not mix.
   CNC order notes (threaded holes)
 </p>
 
-PCB source (JLCPCB / EasyEDA Pro): [`hardware/easyeda/ProPrj_YHorizon-JM.epro2`](hardware/easyeda/ProPrj_YHorizon-JM.epro2). Gerber files: [`hardware/fabrication/Gerber_YHorizon-JM.zip`](hardware/fabrication/Gerber_YHorizon-JM.zip). Schematic PDF: [`hardware/schematic/SCH_YHorizon-JM.pdf`](hardware/schematic/SCH_YHorizon-JM.pdf).
+- **JM1** PCB source (JLCPCB / EasyEDA Pro): [`hardware/JM1/ProPrj_YH-JM1.epro2`](hardware/JM1/ProPrj_YH-JM1.epro2), Gerber [`hardware/JM1/Gerber_YH-JM1.zip`](hardware/JM1/Gerber_YH-JM1.zip), schematic [`hardware/JM1/SCH_YH-JM1.pdf`](hardware/JM1/SCH_YH-JM1.pdf), PCB PDF [`hardware/JM1/PCB_YH-JM1.pdf`](hardware/JM1/PCB_YH-JM1.pdf).
+- **JM2** PCB source (JLCPCB / EasyEDA Pro): [`hardware/JM2/ProPrj_YH-JM2.epro2`](hardware/JM2/ProPrj_YH-JM2.epro2), Gerber [`hardware/JM2/Gerber_YH-JM2.zip`](hardware/JM2/Gerber_YH-JM2.zip), schematic [`hardware/JM2/SCH_YH-JM2.pdf`](hardware/JM2/SCH_YH-JM2.pdf).
 
 **Buy from the website: [YH-JM1 actuators and accessories](https://yhorizon.tech/jm/buy.html).** Join QQ discussion group **1065885316** to get a website discount code. The assembled actuator costs **CNY 399 after applying the code**.
 
@@ -237,10 +239,8 @@ Use of the project must meet the GPLv3 and CERN-OHL-S obligations. To keep deriv
 | `mechanical/JM1/gears/` | Kit gears; do not mix with the production gear set |
 | `mechanical/JM1/bom/` | JM1 mechanical BOM and hardware purchase links |
 | [`mechanical/JM2/`](mechanical/JM2/) | JM2 (80 series) STEP assemblies and parts with original filenames |
-| `hardware/easyeda/` | EasyEDA Pro / JLCPCB source project |
-| `hardware/schematic/` | Schematics |
-| `hardware/fabrication/` | Board fabrication files |
-| `hardware/bom/` | Electronics BOM |
+| `hardware/JM1/` | JM1 driver hardware files (EasyEDA Pro project, schematic, PCB PDF, Gerber, BOM) |
+| `hardware/JM2/` | JM2 driver hardware files (EasyEDA Pro project, schematic, Gerber, BOM) |
 | `firmware/` | GD32F303 firmware 1.8 (`App/`, `Foc/`, `Boards/`, `Port/`, `Drivers/`, `Hw/`; board configs in `firmware/Boards/<board>/board_config.h`) |
 | `host-rs/` | Rust host 0.4.0. Illustrated guide: `host-rs/README.md` |
 | `sdk/` | Communication SDK 0.1.0, for your own control program |
@@ -332,7 +332,7 @@ t_ref = clamp(t_ref, -V_LIMIT, +V_LIMIT)
 
 Velocity estimation uses 20 kHz differentiated electrical angle through a 500 Hz 2nd-order Butterworth filter (`CFG_VEL_LPF_HZ`) for FOC/protection, plus a 200 Hz 2nd-order PLL for the outer loop. Classic CAN 1 Mbps (little-endian, Node ID 1–63) carries Motion (`0x100+ID`), Velocity (`0x140+ID`), Gains (`0x180+ID`), Position (`0x1C0+ID`), Group Sync (`0x080`), Management (`0x200+ID`), ACK (`0x280+ID`), Motion Feedback (`0x300+ID`), Status (`0x380+ID`), Current State (`0x400+ID`), Current Config (`0x440+ID`), Commissioning (`0x480+ID`), Direct Iq (`0x4C0+ID`), Sync Reply/Feedback (`0x500+ID`/`0x540+ID`), and Drive Diagnostics (`0x580+ID`).
 
-Debug output uses SEGGER RTT over SWD (JTAG disabled; PA15/PB3/PB4 used by SPI2; do not use SWO). Three-phase software overcurrent threshold `CFG_I_TRIP_A` defaults to `min(1.5 × CFG_I_MAX_A, 30 A)`; current-sense fault, consecutive encoder errors, or closed-loop bus fault disables the bridge and latches a fault (software checks do not replace hardware short-circuit protection).
+Debug output uses SEGGER RTT over SWD (JTAG disabled; PA15/PB3/PB4 used by SPI2; do not use SWO). Three-phase software overcurrent threshold `CFG_I_TRIP_A` is `3.6 A` on `YH_JM` and defaults to `min(1.5 × CFG_I_MAX_A, 30 A)` on other variants; current-sense fault, consecutive encoder errors, or closed-loop bus fault disables the bridge and latches a fault (software checks do not replace hardware short-circuit protection).
 
 ## Host
 

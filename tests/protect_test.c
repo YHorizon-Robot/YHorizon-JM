@@ -24,6 +24,17 @@ static void TestDefaults(void)
   Protect_Init();
   CHECK(CFG_I_MAX_A <= CFG_I_LIMIT_A);
   CHECK(CFG_I_MAX_A <= 2.0f * CFG_MOTOR_RATED_A + 1e-6f);
+#ifdef TEST_YH_JM
+  CHECK(CFG_I_MAX_A == 3.2f && CFG_MOTOR_RATED_A == 1.7f);
+  CHECK(CFG_I_TRIP_A == 3.6f && CFG_TUNE_TRIAL_TRIP_A == 3.6f);
+  CHECK(CFG_TUNE_PIPE_I_A == 2.4f && CFG_TUNE_TRIAL_I_A == 1.0f);
+  CHECK(CFG_TUNE_LOCK_I_A == 0.30f && CFG_STOP_I_A == 0.60f);
+  CHECK(CFG_FRICTION_MAX_A == 0.30f && CFG_PLANT_FF_MAX_A == 1.2f);
+  CHECK(CFG_I2T_FOLD == 1.05f && CFG_I2T_TAU_S == 120.0f);
+#else
+  CHECK(CFG_I2T_FOLD == 1.0f && CFG_I2T_TAU_S == 60.0f);
+#endif
+  CHECK(CFG_I2T_RELEASE == 0.9f && CFG_I2T_TRIP == 1.2f);
   CHECK(CFG_I_TRIP_A <= CFG_I_TRIP_HW_A && CFG_I_TRIP_A <= 1.5f * CFG_I_MAX_A + 1e-6f);
   CHECK(Protect_CurrentLimit() == CFG_I_MAX_A);
   CHECK(Protect_RegenScale() == 1.0f);
@@ -72,7 +83,7 @@ static void TestThermal(void)
   CHECK(RunThermal(CFG_MOTOR_RATED_A, 10U * tau) == 10U * tau);
   CHECK(Protect_CurrentLimit() == CFG_I_MAX_A && Protect_Warning() == 0U);
 
-  /** 两倍额定：x 从 0 起约 0.29τ 降额，0.36τ 跳闸。 */
+  /** 两倍额定，按各配置的降额点校验。继续强制超额采样仍应触发过载。 */
   Protect_Init();
   unsigned fold = 0U;
   for (unsigned i = 0U; i < tau; ++i)
@@ -80,7 +91,7 @@ static void TestThermal(void)
     (void)Protect_Thermal(4.0f * CFG_MOTOR_RATED_A * CFG_MOTOR_RATED_A);
     if (Protect_Warning() != 0U) { fold = i; break; }
   }
-  NEAR((float)fold / (float)tau, -logf(0.75f), 0.01f);
+  NEAR((float)fold / (float)tau, -logf(1.0f - CFG_I2T_FOLD / 4.0f), 0.01f);
   CHECK(Protect_Warning() == SERVO_WARN_CURRENT_LIMIT);
   CHECK(Protect_CurrentLimit() == fminf(CFG_MOTOR_RATED_A, CFG_I_MAX_A));
   const unsigned trip = fold + RunThermal(2.0f * CFG_MOTOR_RATED_A, tau);
@@ -102,11 +113,40 @@ static void TestThermal(void)
   CHECK(RunThermal(NAN, tau) < tau);
 }
 
+#ifdef TEST_YH_JM
+static void TestPeakFold(float amps)
+{
+  Protect_Init();
+  unsigned ticks = 0U;
+  while (Protect_Warning() == 0U && ticks < 100U * CFG_CTRL_HZ)
+  {
+    CHECK(Protect_Thermal(amps * amps) == 0U);
+    ++ticks;
+  }
+  const float seconds = ticks * CFG_CTRL_DT_S;
+  const float original = -60.0f * logf(1.0f - 1.2f * 1.2f / (amps * amps));
+  NEAR(seconds / original, 5.0f, 0.5f);
+  CHECK(Protect_Warning() == SERVO_WARN_CURRENT_LIMIT && Protect_CurrentLimit() == 1.7f);
+  CHECK(RunThermal(1.7f, 60U * CFG_CTRL_HZ) == 60U * CFG_CTRL_HZ);
+  CHECK(Protect_CurrentLimit() == 1.7f);
+  CHECK(RunThermal(0.0f, 10U * CFG_CTRL_HZ) == 10U * CFG_CTRL_HZ);
+  CHECK(Protect_CurrentLimit() == 1.7f);
+  CHECK(RunThermal(0.0f, 12U * CFG_CTRL_HZ) == 12U * CFG_CTRL_HZ);
+  CHECK(Protect_Warning() == 0U && Protect_CurrentLimit() == 3.2f);
+  printf("YH_JM: %.1f A cold model fold at %.3f s (%.2fx), recovery verified\n",
+         (double)amps, (double)seconds, (double)(seconds / original));
+}
+#endif
+
 int main(void)
 {
   TestDefaults();
   TestBus();
   TestThermal();
+#ifdef TEST_YH_JM
+  TestPeakFold(2.4f);
+  TestPeakFold(CFG_I_MAX_A);
+#endif
   printf("protect: %u checks passed (I_MAX %.1f A, trip %.1f A)\n", checks,
          (double)CFG_I_MAX_A, (double)CFG_I_TRIP_A);
   return 0;

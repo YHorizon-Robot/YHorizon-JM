@@ -174,17 +174,58 @@ static void ParameterSweep(void)
          BOARD_NAME, (double)worst_settle, (double)worst_overshoot);
 }
 
+#ifdef TEST_YH_JM
+/* 两轮 24 V 辨识和设备已保存的参数，分别验证缺省 PI 及各次整定 PI。 */
+static void JmPeakAndReversal(void)
+{
+  static const struct { float r, lq, bw; } samples[] = {
+    {3.0038f, 0.000532f, 1000.0f}, {3.0097f, 0.000459f, 1000.0f},
+    {3.10549f, 0.00100471f, 885.49f}
+  };
+  const float commands[] = {CFG_I_MAX_A, -CFG_I_MAX_A, CFG_I_MAX_A, CFG_MOTOR_RATED_A};
+  float peak = 0.0f;
+  for (unsigned i = 0U; i < sizeof(samples) / sizeof(samples[0]); ++i)
+  for (unsigned tuned = 0U; tuned <= 1U; ++tuned)
+  for (unsigned delay = 1U; delay <= 2U; ++delay)
+  {
+    Plant p;
+    InitPlant(&p, CFG_MOTOR_R_OHM, CFG_MOTOR_L_H, 1.0f, 1.0f, delay, 1.137f);
+    p.r = samples[i].r;
+    p.l = samples[i].lq;
+    if (tuned)
+    {
+      Foc_CurrentInit(&p.cur, p.r, p.l, samples[i].bw, p.bus, CFG_I_LIMIT_A, CFG_V_LIMIT);
+    }
+    for (unsigned j = 0U; j < sizeof(commands) / sizeof(commands[0]); ++j)
+    {
+      Foc_Dq_t dq = {0};
+      for (unsigned n = 0U; n < TEST_STEPS; ++n)
+      {
+        dq = Tick(&p, 0.0f, commands[j]);
+        peak = fmaxf(peak, hypotf(dq.d, dq.q));
+      }
+      Near(dq.q, commands[j], 0.002f, "JM peak, reversal and folded current tracking");
+    }
+  }
+  Check(peak < CFG_I_TRIP_A, "JM simulated peak below unchanged phase trip");
+  printf("YH_JM: simulated peak %.3f A, phase trip %.2f A\n", (double)peak, (double)CFG_I_TRIP_A);
+}
+#endif
+
 static void SaturationAndReversal(void)
 {
   Plant p;
   Foc_Dq_t measured = {0.0f, 0.0f};
   unsigned n;
   unsigned last_outside = 0U;
-  const float feasible = 24.0f * TEST_VLIM / 5.16f;
-  InitPlant(&p, 5.16f, 0.00238f, 1.0f, 1.0f, 2U, 0.0f);
+  /* 沿用固定的高阻 RL 负载验证深饱和及退出，5 A 仅送给裸 PI。
+   * 当前 JM 的真实上限和绕组参数由 JmPeakAndReversal 单独验证。 */
+  const float r = 5.16f, l = 0.00238f;
+  const float feasible = 24.0f * TEST_VLIM / r;
+  InitPlant(&p, r, l, 1.0f, 1.0f, 2U, 0.0f);
   for (n = 0U; n < 400U; ++n) { measured = Tick(&p, 0.0f, 5.0f); }
   Near(measured.q, feasible, 0.003f, "5 A request is voltage-limited by RL plant");
-  printf("JM locked-rotor ideal 24 V capability at 0.45 pu: %.4f A (5 A is a ceiling)\n",
+  printf("High-R test load at 24 V, 0.45 pu: %.4f A (5 A simulated request)\n",
          (double)measured.q);
   for (n = 0U; n < TEST_STEPS; ++n)
   {
@@ -200,7 +241,7 @@ static void SaturationAndReversal(void)
   (void)MeasureStep(&p, 1.0f);
 
   /* Exercise diagonal saturation as well as the q-only operating case. */
-  InitPlant(&p, 5.16f, 0.00238f, 1.0f, 1.0f, 2U, 2.317f);
+  InitPlant(&p, r, l, 1.0f, 1.0f, 2U, 2.317f);
   for (n = 0U; n < 400U; ++n) { measured = Tick(&p, 4.0f, -4.0f); }
   Near(hypotf(measured.d, measured.q), feasible, 0.005f, "diagonal voltage saturation");
   Near(measured.d, -measured.q, 0.005f, "radial saturation preserves direction");
@@ -216,7 +257,7 @@ static void BusChanges(void)
   const float supplies[3] = {12.0f, 36.0f, 24.0f};
   unsigned supply;
   unsigned n;
-  InitPlant(&p, 5.16f, 0.00238f, 1.0f, 1.0f, 2U, 0.637f);
+  InitPlant(&p, CFG_MOTOR_R_OHM, CFG_MOTOR_L_H, 1.0f, 1.0f, 2U, 0.637f);
   (void)MeasureStep(&p, 1.0f);
   for (supply = 0U; supply < 3U; ++supply)
   {
@@ -252,7 +293,7 @@ static void InvalidInputs(void)
   unsigned n;
   unsigned field;
 
-  Foc_CurrentInit(NULL, 5.16f, 0.00238f, TEST_BW, 24.0f, TEST_ILIM, TEST_VLIM);
+  Foc_CurrentInit(NULL, CFG_MOTOR_R_OHM, CFG_MOTOR_L_H, TEST_BW, 24.0f, TEST_ILIM, TEST_VLIM);
   Foc_CurrentSetVbus(NULL, 24.0f);
   Foc_CurrentReset(NULL);
   Foc_CurrentStep(NULL, 0, 0, 0, 0, 0, TEST_DT, 1U);
@@ -261,7 +302,7 @@ static void InvalidInputs(void)
     for (field = 0U; field < 6U; ++field)
     {
       float inputs[6] = {0, 0, 0, 0, 1, TEST_DT};
-      Foc_CurrentInit(&cur, 5.16f, 0.00238f, TEST_BW, 24, TEST_ILIM, TEST_VLIM);
+      Foc_CurrentInit(&cur, CFG_MOTOR_R_OHM, CFG_MOTOR_L_H, TEST_BW, 24, TEST_ILIM, TEST_VLIM);
       Foc_CurrentStep(&cur, 0, 0, 0, 0, 1, TEST_DT, 1U);
       inputs[field] = invalid[n];
       Foc_CurrentStep(&cur, inputs[0], inputs[1], inputs[2], inputs[3], inputs[4], inputs[5], 1U);
@@ -271,7 +312,7 @@ static void InvalidInputs(void)
     Check(cur.vbus_valid == 0U, "nonfinite Vbus is invalid");
     CheckZeroPi(&cur);
   }
-  Foc_CurrentInit(&cur, 5.16f, 0.00238f, TEST_BW, 24, TEST_ILIM, TEST_VLIM);
+  Foc_CurrentInit(&cur, CFG_MOTOR_R_OHM, CFG_MOTOR_L_H, TEST_BW, 24, TEST_ILIM, TEST_VLIM);
   Foc_CurrentSetVbus(&cur, 0.0f);
   Check(cur.vbus_valid == 0U, "zero bus cannot fall back to nominal");
   Foc_CurrentStep(&cur, 0, 0, 0, 0, 1, TEST_DT, 1U);
@@ -293,13 +334,13 @@ static void InvalidInputs(void)
   Check(isfinite(cur.vd) && isfinite(cur.vq), "large finite reference is vector-limited");
   Foc_CurrentStep(&cur, 0, 0, 0, 0, 1, FLT_MAX, 1U);
   CheckZeroPi(&cur);
-  Foc_CurrentInit(&cur, NAN, 0.00238f, TEST_BW, 24, TEST_ILIM, TEST_VLIM);
+  Foc_CurrentInit(&cur, NAN, CFG_MOTOR_L_H, TEST_BW, 24, TEST_ILIM, TEST_VLIM);
   Foc_CurrentStep(&cur, 0, 0, 0, 0, 1, TEST_DT, 1U);
   CheckZeroPi(&cur);
-  Foc_CurrentInit(&cur, 5.16f, 0.00238f, 0, 24, TEST_ILIM, TEST_VLIM);
+  Foc_CurrentInit(&cur, CFG_MOTOR_R_OHM, CFG_MOTOR_L_H, 0, 24, TEST_ILIM, TEST_VLIM);
   Foc_CurrentStep(&cur, 0, 0, 0, 0, 1, TEST_DT, 1U);
   CheckZeroPi(&cur);
-  Foc_CurrentInit(&cur, 5.16f, 0.00238f, TEST_BW, 24, TEST_ILIM, TEST_VLIM);
+  Foc_CurrentInit(&cur, CFG_MOTOR_R_OHM, CFG_MOTOR_L_H, TEST_BW, 24, TEST_ILIM, TEST_VLIM);
   Foc_CurrentStep(&cur, 0, 0, 0, 0, 1, TEST_DT, 1U);
   Foc_CurrentStep(&cur, 1, -0.5f, 0, 0, 0, TEST_DT, 0U);
   CheckZeroPi(&cur);
@@ -310,6 +351,9 @@ static void InvalidInputs(void)
 int main(void)
 {
   Foc_MathInit();
+#ifdef TEST_YH_JM
+  JmPeakAndReversal();
+#endif
   ParameterSweep();
   SaturationAndReversal();
   BusChanges();

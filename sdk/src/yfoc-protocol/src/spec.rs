@@ -159,6 +159,7 @@ pub mod commission {
     pub const ERR_ZERO: u8 = 0x12;
     pub const ERR_TDIR: u8 = 0x13;
     pub const ERR_CORRECTION: u8 = 0x14;
+    pub const ERR_ZERO_SETTLE: u8 = 0x15;
     pub const INFO_PAGE_BOARD: u8 = 0;
     pub const INFO_PAGE_ENCODER: u8 = 1;
     pub const INFO_PAGE_LIVE: u8 = 2;

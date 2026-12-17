@@ -1,6 +1,6 @@
 # YH-JM2（80 系列）机械模型
 
-[返回项目说明](../../README.md#当前电机)
+[返回项目说明](../../README.md#当前电机) · 硬件资料：[EasyEDA 源工程](../../hardware/JM2/ProPrj_YH-JM2.epro2) · [原理图](../../hardware/JM2/SCH_YH-JM2.pdf) · [Gerber](../../hardware/JM2/Gerber_YH-JM2.zip) · [BOM](../../hardware/JM2/BOM_YH-JM2.xlsx)
 
 查看整机时，直接打开[整机装配体](asm/YH-JM2装配体开源版本.STEP)。整机和 WK5515H 子装配体均内含零件几何，可单独打开。
 

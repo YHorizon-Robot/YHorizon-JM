@@ -37,13 +37,13 @@ const NOTES: &[MotorNote] = &[
         board: "YH_JM",
         gear: Some(8.0),
         model: "YH_JM · WK4310",
-        profile: "14 对极 · 减速比 8 · 双编码器游标 30/31 · 额定 1.2 A / 36 rad/s",
+        profile: "14 对极 · 减速比 8 · 双编码器游标 30/31 · 持续电流基准 1.7 A / 36 rad/s",
         wn_hz: None,
         bandwidth: "使用自动频率（≤40 Hz）。转子惯量小，不建议手动上调。",
         cautions: &[
-            "指令电流上限 2.4 A；惯量激励从 0.02 A 爬升，上限 0.70 A。",
+            "短时 Iq 上限 3.2 A，热降额后 1.7 A。惯量激励从 0.02 A 爬升，上限 0.70 A。",
             "辨识惯量接近 0 表明加速段已超速，该次结果不应保存。",
-            "实测相电阻、电感明显低于铭牌属正常现象。",
+            "默认相电阻 3.01 Ω，相电感 0.45 mH。板温无法反映绕组温度，峰值允许时长需单独验证。",
         ],
     },
     MotorNote {
@@ -74,14 +74,14 @@ const NOTES: &[MotorNote] = &[
     },
     MotorNote {
         board: "YH_JM2",
-        gear: None,
+        gear: Some(240.0 / 7.0),
         model: "YH_JM2",
-        profile: "14 对极 · 减速比 31 · 双编码器游标 30/31 · 额定 2.5 A / 25 rad/s",
+        profile: "14 对极 · 总减速比 240/7（约 34.286）· 双编码器游标 30/31 · 额定 2.5 A / 25 rad/s",
         wn_hz: None,
-        bandwidth: "使用自动频率（≤40 Hz）。尚无整机校准数据，手动上调需逐级验证。",
+        bandwidth: "使用自动频率（≤40 Hz）。更改减速比后需重新校准并核对输出轴位置。",
         cautions: &[
             "指令电流上限 5 A。",
-            "掉电后可恢复多圈位置，上电后核对输出轴位置是否连续。",
+            "默认相电阻 0.65 Ω。上电定圈范围为输出轴零点两侧各约 163°，重启后核对位置。",
         ],
     },
 ];
@@ -143,7 +143,10 @@ mod tests {
         assert_eq!(model("YH_JM", 8.0), Some("YH_JM · WK4310"));
         assert_eq!(model("YH_JM", 6.0), Some("YH-JM-6006"));
         assert_eq!(model("YH_JM", 10.0), Some("YH-JM-4310"));
-        assert_eq!(model("YH_JM2", 31.0), Some("YH_JM2"));
+        assert_eq!(model("YH_JM2", 34.286), Some("YH_JM2"));
+        assert_eq!(model("YH_JM2", 34.29), Some("YH_JM2"));
+        assert_eq!(model("YH_JM2", 4.286), None);
+        assert_eq!(model("YH_JM2", 31.0), None);
         assert_eq!(model("YH_JM", 5.0), None);
     }
 }

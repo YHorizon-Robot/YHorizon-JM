@@ -222,6 +222,7 @@ ERR_ECC = 17
 ERR_ZERO = 18
 ERR_TDIR = 19
 ERR_CORRECTION = 20
+ERR_ZERO_SETTLE = 21
 
 # INFO 页号（参数 Byte0）。
 # 0 板卡与标定状态；1 编码器与减速比；2 母线、Kt 与已提交标志；3 零点；

@@ -755,6 +755,7 @@ struct AutoPipelineBus {
     voltage_loop: bool,
     improves_ff: bool,
     pipe: Option<u8>,
+    pipe_error: Option<u8>,
     outer_page: bool,
     outer_reply: [u16; 3],
     reject_commit: bool,
@@ -773,7 +774,7 @@ impl AutoPipelineBus {
         Self {
             inner,
             truncate_ff: false, stall_with_ff: false, oscillating_hold: false, oscillate_once: false, miss_first_hold: false, voltage_loop: false, improves_ff: true, pipe: None,
-            outer_page: false, outer_reply: [0; 3], runs: Vec::new(),
+            pipe_error: None, outer_page: false, outer_reply: [0; 3], runs: Vec::new(),
             reject_commit: false, status_queries: 0, readback_words: 0,
         }
     }
@@ -851,7 +852,13 @@ impl CanBus for AutoPipelineBus {
             if a == PIPE {
                 self.outer_reply[0] = u16::from_le_bytes([token_lo, token_hi]);
                 self.outer_reply[1] = goal as u16;
-                self.pipe = Some(if self.truncate_ff { 7 } else if self.oscillating_hold { 15 } else { 0 });
+                self.pipe = Some(self.pipe_error.unwrap_or(if self.truncate_ff {
+                    ERR_DATA
+                } else if self.oscillating_hold {
+                    yfoc_protocol::commission::ERR_NOISE
+                } else {
+                    0
+                }));
                 if self.pipe == Some(0) { self.stage_pipeline(); }
             } else {
                 self.pipe = None;
@@ -905,6 +912,10 @@ impl CanBus for AutoPipelineBus {
                 for (bytes, value) in reply[2..].chunks_exact_mut(2).zip(self.outer_reply) {
                     bytes.copy_from_slice(&value.to_le_bytes());
                 }
+            }
+            (INFO, INFO_PAGE_RL) if self.pipe_error.is_some() => {
+                reply[2..4].copy_from_slice(&3156_u16.to_le_bytes());
+                reply[4..].copy_from_slice(&327_u32.to_le_bytes());
             }
             (STATUS, _) if self.pipe.is_some() => {
                 let failed = self.pipe.unwrap();
@@ -985,12 +996,33 @@ fn one_shot_auto_stages_verified_alignment_then_commits_only_the_validated_bundl
 }
 
 #[test]
+fn pipeline_zero_timeout_distinguishes_legacy_error_and_keeps_measured_rl() {
+    use yfoc_protocol::commission::{ERR_ZERO, ERR_ZERO_SETTLE};
+    for code in [ERR_ZERO_SETTLE, ERR_ZERO] {
+        let mut bus = AutoPipelineBus::fresh();
+        bus.pipe_error = Some(code);
+        let error = bus.run().unwrap_err();
+        assert!(error.contains("第 4 步电角度零点"), "{error}");
+        assert!(error.contains("已测 Rs 3.156 Ω，Ld 0.327 mH"), "{error}");
+        assert!(!error.contains("已采集"), "{error}");
+        if code == ERR_ZERO_SETTLE {
+            assert!(error.contains("等待静止超时") && !error.contains("各极对"), "{error}");
+        } else {
+            assert!(error.contains("各极对") && error.contains("旧固件"), "{error}");
+        }
+        assert_eq!(bus.runs, [(PIPE, 0, 0, 0)]);
+        assert_eq!(bus.inner.commits, 0);
+    }
+}
+
+#[test]
 fn one_shot_auto_never_commits_partial_results() {
     let mut bus = AutoPipelineBus::fresh();
     bus.truncate_ff = true;
     let before = bus.inner.saved;
     let error = bus.run().unwrap_err();
     assert!(error.contains("采样数据无效"), "{error}");
+    assert!(!error.contains("已采集") && !error.contains("已测 Rs"), "{error}");
     assert!(bus.runs.last().is_some_and(|&(kind, _, _, _)| kind == PIPE));
     assert_eq!(bus.inner.commits, 0);
     assert_eq!(bus.inner.saved, before);
@@ -999,7 +1031,7 @@ fn one_shot_auto_never_commits_partial_results() {
 
 fn jm_pipeline_cases() -> Vec<(&'static str, PipelineBus)> {
     let specs = [
-        ("YH-JM", 8.0, true, [30, 31], 5.16_f32, 0.00238_f32, Some((0.008_f32, 0.080_f32))),
+        ("YH-JM", 8.0, true, [30, 31], 3.01_f32, 0.00045_f32, Some((0.008_f32, 0.080_f32))),
         ("YH-JM-4310", 10.0, false, [0, 0], 0.95, 0.000334, None),
         ("YH-JM-6006", 6.0, false, [0, 0], 0.165, 0.0001525, Some((0.008, 0.080))),
         ("YH-JM-6012", 7.75, false, [32, 31], 0.29, 0.0001695, Some((0.01352, 0.1352))),
@@ -1227,6 +1259,9 @@ fn jm_faster_scan_never_turns_a_tracking_failure_or_device_fault_into_a_save() {
         let result = execute(&mut bus, Action::Run { node: 1, step: Step::Pid,
             excitation: EncoderExcitation::default() }, &AtomicBool::new(false), |_| {});
         let message = result.unwrap_err();
+        if fault == 1 {
+            assert!(message.contains(&format!("已采集 {} 点", bus.count)), "{message}");
+        }
         if fault == 0 {
             assert!(message.contains("未通过三档速度"), "{message}");
             assert!(bus.trials.iter().any(|(kind, _)| *kind == VELOCITY));

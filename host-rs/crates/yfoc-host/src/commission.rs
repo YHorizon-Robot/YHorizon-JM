@@ -433,7 +433,8 @@ fn error_name(n: u8) -> String {
         ERR_NOISE => "电流零偏噪声超出允许范围",
         ERR_SPIN => "编码器拖转圈数与极对数不符（强拖失步）",
         ERR_ECC => "偏心测量覆盖的分区不足",
-        ERR_ZERO => "电角度零点等不到静止或各极对不一致",
+        ERR_ZERO => "第 4 步电角度零点校验失败（各极对零点不一致，旧固件也可能是等待静止超时）",
+        ERR_ZERO_SETTLE => "第 4 步电角度零点等待静止超时（1.2 秒内未连续判稳 50 ms）。请检查轴是否受力或编码器读数是否抖动",
         ERR_TDIR => "转矩方向测试时电机没有转动",
         ERR_CORRECTION => "求出的编码器修正超限，设备拒绝写入",
         other => return format!("未知错误 {other}"),
@@ -680,15 +681,14 @@ impl Link<'_> {
                 break word(&state[2..]) as usize;
             }
             if state[0] == ST_FAILED {
-                let mut message = format!(
-                    "试验 {kind} 已停机。{}，已采集 {} 点",
-                    error_name(state[4]),
-                    word(&state[2..])
-                );
+                let mut message = format!("试验 {kind} 已停机。{}", error_name(state[4]));
                 if kind == PIPE {
+                    // 流水线只在全部完成后填充回读缓冲，失败时的点数不代表实际采样量。
                     if let Some(measured) = self.measured_rl() {
                         message.push_str(&measured);
                     }
+                } else {
+                    message.push_str(&format!("，已采集 {} 点", word(&state[2..])));
                 }
                 return Err(message);
             }

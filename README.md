@@ -56,7 +56,7 @@ YHorizon-JM 是开源关节电机。本分支提供 GD32F303 固件 1.8、Rust �
 
 ## 当前电机
 
-**[YH-JM2（80 系列）](mechanical/JM2/)** 提供[整机装配体](mechanical/JM2/asm/YH-JM2装配体开源版本.STEP)、WK5515H 无框电机子装配体和 24 个零件（12 个结构件、8 个齿轮、4 个无框电机零件）的 STEP 模型；标准件已包含在整机装配体中。
+**[YH-JM2（80 系列）](mechanical/JM2/)** 提供[整机装配体](mechanical/JM2/asm/YH-JM2装配体开源版本.STEP)、WK5515H 无框电机子装配体和 24 个零件（12 个结构件、8 个齿轮、4 个无框电机零件）的 STEP 模型（标准件已包含在整机装配体中）；驱动板硬件资料见[嘉立创 EDA Pro 源工程](hardware/JM2/ProPrj_YH-JM2.epro2)、[原理图 PDF](hardware/JM2/SCH_YH-JM2.pdf)、[Gerber](hardware/JM2/Gerber_YH-JM2.zip) 与 [BOM](hardware/JM2/BOM_YH-JM2.xlsx)。
 
 <p align="center">
   <img src="images/JM1-JM2-front.jpg" alt="YH-JM1（左）与 YH-JM2（右）整机尺寸对比" width="52%"/>
@@ -97,18 +97,18 @@ YHorizon-JM 是开源关节电机。本分支提供 GD32F303 固件 1.8、Rust �
 
 | 预设 | 板卡 | 电机与反馈配置 |
 | --- | --- | --- |
-| `YH_JM` | YH_JM | 原款 WK4310，8:1，MT6701 双编码器，30 主齿 / 31 从齿 |
+| `YH_JM` | YH_JM | 原款 WK4310，8:1，MT6701 双编码器，30 主齿 / 31 从齿，相电阻 3.01 Ω，[短时 3.2 A / 降额后 1.7 A](guide/current-loop.md#jm-电流限制) |
 | `YH-JM-6006` | YH_JM | 6:1，电机端单编码器，14 极对，相电阻 0.33 Ω，相电感 305 µH |
 | `YH-JM-6012` | YH_JM | 7.75:1，仅使用电机端主编码器，14 极对，游标编码器停用 |
 | `YH-JM-4310` | YH_JM | 10:1，电机端单编码器，14 极对，线间电阻 1.90 Ω（等效相电阻 0.95 Ω），相电感 668 µH |
-| `YH_JM2` | YH_JM2 | GD32F303，8 MHz 晶振，KTH7812，双编码器，减速比 31 |
+| `YH_JM2` | YH_JM2 | GD32F303，8 MHz 晶振，KTH7812，双编码器，总减速比 240/7（约 34.286） |
 | `YH_JM-factory` / `YH_JM2-factory` | YH_JM / YH_JM2 | 对应原双编码器板的工厂测试 |
 
 `YH-JM-6006`、`YH-JM-6012`、`YH-JM-4310` 三款新型号共用 `YH_JM` 的 GD32F303、32 MHz 晶振和 MT6701 接口。上位机烧录时选物理板卡 `YH_JM`，再选择对应型号固件（例如 `firmware/build/YH-JM-6012/YHorizon-JM.bin`）。三款新型号以 300 Hz 电流环带宽和各自相 R/L 计算初始 PI，装机后可重新整定；取得按峰值 Iq 定义的转矩常数 Kt（Nm/A）后，填写对应 `firmware/Boards/<型号>/board_config.h` 的 `CFG_MOTOR_KT_NM_A` 并重新构建。Kt 为 0 时可使用直接 Iq、速度和位置控制；以 Nm 为单位的转矩反馈、前馈和阻抗控制依赖有效 Kt。
 
 新增板卡或型号：复制一个 `firmware/Boards/` 目录，修改 `board_config.h` 和 `board.cmake`，再在 `firmware/CMakePresets.json` 加一项。
 
-**64 V 改版说明。** 当前公开 BOM 的六只功率 MOSFET（Q1～Q6）为 HSBB6066，漏源电压绝对最大额定值为 60 V。若以 64 V 母线为设计目标，须更换有足够耐压裕量的 MOSFET，并核对母线电容、保护器件和电源芯片的耐压，验证开关和回生电压尖峰后才能确定改版的工作上限。[驱动板 BOM](hardware/bom/BOM_YHorizon-JM.xlsx) · [MOSFET 数据手册](https://atta.szlcsc.com/upload/public/pdf/source/20260204/C199340FEBF356CDA717DBD1EAA96350.pdf)
+**64 V 改版说明。** 当前公开 BOM 的六只功率 MOSFET（Q1～Q6）为 HSBB6066，漏源电压绝对最大额定值为 60 V。若以 64 V 母线为设计目标，须更换有足够耐压裕量的 MOSFET，并核对母线电容、保护器件和电源芯片的耐压，验证开关和回生电压尖峰后才能确定改版的工作上限。[驱动板 BOM](hardware/JM1/BOM_YH-JM1.xlsx) · [MOSFET 数据手册](https://atta.szlcsc.com/upload/public/pdf/source/20260204/C199340FEBF356CDA717DBD1EAA96350.pdf)
 
 早期 D57 样机的 3 N·m 视频见下文「复刻」。
 
@@ -121,7 +121,7 @@ YHorizon-JM 是开源关节电机。本分支提供 GD32F303 固件 1.8、Rust �
 - **电压内环：** 20 kHz `Vd=0`，`Vq = closed_loop_dir * t_ref`，逆 Park + SVPWM。电流仍采样并做 Clarke/Park，供观测；20 kHz 对 Vd/Vq 限变化率 `CFG_V_SLEW_PU_S`。
 - **电流内环：** `Iq_ref = t_ref * (I_LIMIT / V_LIMIT)`，`Id_ref=0`，20 kHz Id/Iq PI 输出 Vd/Vq 调节 PWM（开环与校准电压路径不受此项影响）。`CFG_V_LIMIT=0.45` 是相电压空间矢量幅值与 Vbus 的比值（理论线电压峰值为 `sqrt(3) × 0.45 × Vbus`），给低侧电流采样留出窗口。
 
-通过 CAN `SET_INNER_LOOP` 或上位机 Current 页切换内环；切换先关桥、清旧目标/积分并重置外环增益，需新指令才恢复。电流 PI 按各板相 R/L 和该板带宽计算：`Kp = L·2πf`，`Ki = R·2πf`。`YH_JM` 默认 425 Hz（关闭提前更新 PWM 时为 350 Hz），电流反馈低通截止频率 1.5 kHz；`YH_JM2` 与三款新型号默认 300 Hz。积分存伏特再除实测母线得到 pu，带径向限幅与条件积分抗饱和；无效母线不使用标称值代替。电流上限 20 A，指令斜坡 1000 A/s。
+通过 CAN `SET_INNER_LOOP` 或上位机 Current 页切换内环；切换先关桥、清旧目标/积分并重置外环增益，需新指令才恢复。电流 PI 按各板相 R/L 和该板带宽计算：`Kp = L·2πf`，`Ki = R·2πf`。`YH_JM` 初始带宽为 350 Hz，电流反馈低通截止频率 1.5 kHz；`YH_JM2` 与三款新型号默认 300 Hz。积分存伏特再除实测母线得到 pu，带径向限幅与条件积分抗饱和；无效母线不使用标称值代替。协议满量程 20 A，实际限流取决于电机配置和热负荷，指令斜坡 1000 A/s。具体参数与模型验证见 [电流环说明](guide/current-loop.md)。
 
 各型号均启用静止、禁桥条件下的电流零点跟踪：上电保留浮点均值，在线经连续 200 ms 和 512 点有效窗口验证才更新；运动、缺样或异常统计不会学习。
 
@@ -147,7 +147,7 @@ YHorizon-JM 是开源关节电机。本分支提供 GD32F303 固件 1.8、Rust �
 
 ### 编码器与上电定圈
 
-`YH_JM` / `YH_JM2` 的两路单圈编码器按 30/31 齿游标合成电机轴多圈（唯一区间 31 圈），再除以板卡减速比（`YH_JM` 为 8，`YH_JM2` 为 31）得到输出轴位置。`YH_JM` 理论总跨度 3.875 圈，零点居中时约为正反各 1.94 圈（需要留出边界裕量时建议用中间约 3 圈）；`YH_JM2` 为 ±0.5 圈。默认多圈零点为 0（游标原点）；`SET_ZERO` 把当前输出轴位置置零并写入 Flash，目标位置设为当时的实际位置，避免上电窜动。
+`YH_JM` / `YH_JM2` 的两路单圈编码器按 30/31 齿游标合成电机轴多圈（唯一区间 31 圈），再除以板卡减速比（`YH_JM` 为 8，`YH_JM2` 总减速比为 240/7）得到输出轴位置。`YH_JM` 理论总跨度 3.875 圈，零点居中时约为正反各 1.94 圈（需要留出边界裕量时建议用中间约 3 圈）；`YH_JM2` 约为 ±0.452 圈（±162.75°）。默认多圈零点为 0（游标原点）；`SET_ZERO` 把当前输出轴位置置零并写入 Flash，目标位置设为当时的实际位置，避免上电窜动。
 
 游标只在上电时定圈，取离保存零点最近的等价角度；运行中位置由电机编码器累加，不再读第二编码器。定圈失败时置状态帧 bit4（固件 1.4），不进入故障；关桥无指令时可自动补定圈。`YH_JM` / `YH_JM2` 校准时正反各拖一整圈电机轴（约 15 s），同时测出第二编码器零偏并存入 Flash；从 1.3 及更早升级后需要重新校准一次。
 
@@ -164,7 +164,8 @@ YHorizon-JM 是开源关节电机。本分支提供 GD32F303 固件 1.8、Rust �
 先对照清单备料、打板，不要直接下单目录里的其它文件：
 
 - 结构件、齿轮、标准件规格及部分采购链接见[机械 BOM](mechanical/JM1/bom/README.md) 和[采购表](mechanical/JM1/bom/组装购买清单.xlsx)。
-- 驱动器元器件：[`hardware/bom/BOM_YHorizon-JM.xlsx`](hardware/bom/BOM_YHorizon-JM.xlsx)
+- JM1 驱动器元器件：[`hardware/JM1/BOM_YH-JM1.xlsx`](hardware/JM1/BOM_YH-JM1.xlsx)
+- JM2 驱动器元器件：[`hardware/JM2/BOM_YH-JM2.xlsx`](hardware/JM2/BOM_YH-JM2.xlsx)
 
 两套机械的齿轮和结构件不能混装。
 
@@ -185,7 +186,8 @@ YHorizon-JM 是开源关节电机。本分支提供 GD32F303 固件 1.8、Rust �
   CNC 下单注意事项（螺纹孔）
 </p>
 
-PCB 源工程（嘉立创 EDA Pro / EasyEDA Pro）：[`hardware/easyeda/ProPrj_YHorizon-JM.epro2`](hardware/easyeda/ProPrj_YHorizon-JM.epro2)。打板也可用 [`hardware/fabrication/Gerber_YHorizon-JM.zip`](hardware/fabrication/Gerber_YHorizon-JM.zip)，原理图 PDF 见 [`hardware/schematic/SCH_YHorizon-JM.pdf`](hardware/schematic/SCH_YHorizon-JM.pdf)。
+- **JM1** PCB 源工程（嘉立创 EDA Pro / EasyEDA Pro）：[`hardware/JM1/ProPrj_YH-JM1.epro2`](hardware/JM1/ProPrj_YH-JM1.epro2)，Gerber [`hardware/JM1/Gerber_YH-JM1.zip`](hardware/JM1/Gerber_YH-JM1.zip)，原理图 [`hardware/JM1/SCH_YH-JM1.pdf`](hardware/JM1/SCH_YH-JM1.pdf)，PCB PDF [`hardware/JM1/PCB_YH-JM1.pdf`](hardware/JM1/PCB_YH-JM1.pdf)。
+- **JM2** PCB 源工程（嘉立创 EDA Pro / EasyEDA Pro）：[`hardware/JM2/ProPrj_YH-JM2.epro2`](hardware/JM2/ProPrj_YH-JM2.epro2)，Gerber [`hardware/JM2/Gerber_YH-JM2.zip`](hardware/JM2/Gerber_YH-JM2.zip)，原理图 [`hardware/JM2/SCH_YH-JM2.pdf`](hardware/JM2/SCH_YH-JM2.pdf)。
 
 **官网购买：[YH-JM1 整机与配件](https://yhorizon.tech/jm/buy.html)。** 加入 QQ 交流群 **1065885316**，群内可领取官网优惠码，整机券后价 **399 元**。
 
@@ -236,10 +238,8 @@ PCB 源工程（嘉立创 EDA Pro / EasyEDA Pro）：[`hardware/easyeda/ProPrj_Y
 | `mechanical/JM1/gears/` | 套件齿轮，不能与量产齿轮互换 |
 | `mechanical/JM1/bom/` | JM1 零件 BOM 和标准件购买链接 |
 | [`mechanical/JM2/`](mechanical/JM2/) | JM2（80 系列）装配体、零件 STEP 和原文件名对照表 |
-| `hardware/easyeda/` | 嘉立创 EDA Pro 源工程 |
-| `hardware/schematic/` | 原理图 |
-| `hardware/fabrication/` | 制板文件 |
-| `hardware/bom/` | 元器件 BOM |
+| `hardware/JM1/` | JM1 驱动板硬件资料（EasyEDA Pro 源工程、原理图、PCB、Gerber、BOM） |
+| `hardware/JM2/` | JM2 驱动板硬件资料（EasyEDA Pro 源工程、原理图、Gerber、BOM） |
 | `firmware/` | GD32F303 固件 1.8（`App/`、`Foc/`、`Boards/`、`Port/`、`Drivers/`、`Hw/`，板级参数在 `firmware/Boards/<板卡名>/board_config.h`） |
 | `host-rs/` | Rust 上位机 0.4.0。图文说明在 `host-rs/README.md` |
 | `sdk/` | 通信 SDK 0.1.0，给自己的控制程序用 |
@@ -374,7 +374,7 @@ Gains `0x180+ID` 中 Byte0=Control Mode、Byte1=Sequence：MOTION 为 Kp `0.01 N
 ### 调试与注意
 
 - **RTT 调试：** 使用 SEGGER RTT（SWD）。JTAG 已关闭，PA15/PB3/PB4 给 SPI2，不要用 SWO。PB1 为按键（改 CAN ID）。主循环约 200 ms 打印一次 `p/v/t/iq`（输出轴毫弧度；`il` 为内环：0 电压 / 1 电流）。
-- **安全与保护：** 当前默认电流内环；三相软件过流阈值 `CFG_I_TRIP_A`（默认 1.5 倍指令上限，不超过 30 A），电流采样异常、编码器连续失效、闭环母线失效均会关桥并闩锁故障，软件检测不替代硬件短路保护。换芯片或拆过编码器后必须重校准。Flash 写入、模式切换和故障恢复均清除旧实时指令。具体保护与上板验证步骤见 [电流环说明](guide/current-loop.md)。
+- **安全与保护：** 当前默认电流内环；三相软件过流阈值 `CFG_I_TRIP_A` 在 `YH_JM` 上为 3.6 A，其他型号默认为 `min(1.5 × CFG_I_MAX_A, 30 A)`。电流采样异常、编码器连续失效、闭环母线失效均会关桥并闩锁故障，软件检测不替代硬件短路保护。换芯片或拆过编码器后必须重校准。Flash 写入、模式切换和故障恢复均清除旧实时指令。具体保护与上板验证步骤见 [电流环说明](guide/current-loop.md)。
 
 ## 上位机
 

@@ -1227,7 +1227,8 @@ fn drive_hint(dev: &DeviceSnap, kind: CyclicKind) -> String {
     let extra = match kind {
         CyclicKind::Current => " 直接 Iq 不叠加齿槽补偿，停止或断开时补发 0 A。",
         CyclicKind::Motion => " 前馈使用输出轴 Nm。电流内环启用齿槽表时，零增益和 0 Nm 也参与补偿。",
-        _ => " 循环中修改数值（回车或拖动）立即替换正在发送的目标。",
+        CyclicKind::Position => " 目标位置是输出轴相对零点的多圈角度（rad）。循环中修改目标会立即生效。",
+        CyclicKind::Velocity => " 循环中修改数值（回车或拖动）立即替换正在发送的目标。",
     };
     format!("{mode}{extra}")
 }

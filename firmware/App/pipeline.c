@@ -1418,7 +1418,7 @@ uint8_t Pipeline_Prepare(uint16_t outer_deci_hz)
   }
   s_v_hi = Foc_Clamp(CFG_TUNE_RS_A * CFG_MOTOR_R_OHM, 0.08f, 0.15f * s_vbus);
   s_v_lo = 0.5f * s_v_hi;
-  s_ilock = Foc_Clamp(0.25f * CFG_MOTOR_RATED_A, 0.25f, 2.0f);
+  s_ilock = Foc_Clamp(CFG_TUNE_LOCK_I_A, 0.25f, 2.0f);
   s_we = (float)CFG_POLE_PAIRS * FOC_TWO_PI / PIPE_REV_S;
   return 0U;
 }
@@ -1658,7 +1658,7 @@ uint8_t Pipeline_OnPwm(uint16_t raw, float motor_rad, float motor_speed)
       if (fabsf(settle_speed) < 0.25f) { s_zero_calm++; }
       else { s_zero_calm = 0U; }
       if (s_zero_calm < Ms(50U) && s_ticks < Ms(1200U)) { break; }
-      if (s_zero_calm < Ms(50U)) { return YP_CM_ERR_ZERO; }
+      if (s_zero_calm < Ms(50U)) { return YP_CM_ERR_ZERO_SETTLE; }
       error = NoteZero(raw);
       if (error != 0U) { return error; }
       if (s_zero_n >= s_pp)
